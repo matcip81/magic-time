@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import aiohttp
 from services.dual.video import byte_range, video_only
 import services.dual.prefetch as dual_prefetch
+import services.extractor_subtitles as extractor_subtitles
 import config as _config
 from config import is_proxy_alive
 import services.proxy_shared as _shared
@@ -67,10 +68,25 @@ _CLEARKEY_EXECUTOR = ThreadPoolExecutor(
 _PARALLEL_MIN_SIZE = 1_500_000  # 1.5 MB
 _PARALLEL_PARTS = 3
 
+# Upstream statuses meaning "slow down, try again", never "this segment is gone".
+# TikTok's image CDN (used by Matchora/HTSport) answers 429/530 on short bursts
+# and players kill the whole HLS session when one of those is relayed back.
+_RATE_LIMIT_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530})
+_RATE_LIMIT_RETRY_DELAYS = (0.6, 1.5, 3.0)
+_RATE_LIMIT_MAX_DELAY = 5.0
+# TikTok image chunks (PNG-wrapped TS on tiktokcdn) are signed once at upload:
+# a 403/404 for one of them stays 403/404 forever and re-extracting the page
+# cannot re-sign it. Skip the gap instead of tearing the stream down.
+_DEAD_IMAGE_STATUSES = frozenset({403, 404, 410})
+
 # Proactive signed-token refresh: re-extract when a segment URL's e= deadline is
 # this close, with a cooldown so one refresh covers a whole token generation.
 _TOKEN_REFRESH_MARGIN_SECONDS = 15.0
 _TOKEN_REFRESH_COOLDOWN_SECONDS = 60.0
+_HLS_PATH_TOKEN_RE = re.compile(
+    r"^(https?://[^/]+/hls/p/(\d{10,13})/[^/]+/)(.*)$",
+    re.IGNORECASE,
+)
 
 
 class HLSProxyStreamingMixin:
@@ -180,8 +196,137 @@ class HLSProxyStreamingMixin:
 
     @staticmethod
     def _is_valid_ts(data: bytes) -> bool:
-        """Unwrapped payload is usable only with a TS sync byte."""
-        return bool(data) and len(data) > 188 and data[0] == 0x47
+        """Unwrapped payload is usable only with repeated TS sync bytes."""
+        if not data or len(data) <= 188 * 2:
+            return False
+        return data[0] == 0x47 and data[188] == 0x47 and data[376] == 0x47
+
+    # --- Filler for unrecoverable image-wrapped segments -------------------
+    # TikTok image chunks are signed once at upload and stay 403/404 forever
+    # once gone; some bursts also answer 429/530. A strict player (VLC/AVPlay)
+    # aborts the whole HLS session if the very first segment is empty, so keep
+    # the last decodable chunk per stream and fall back to a generated blank
+    # TS instead of a 204.
+    _BLANK_TS_CACHE: dict = {}
+
+    def _image_segment_cache(self) -> dict:
+        cache = getattr(self, "_last_image_segments", None)
+        if cache is None:
+            cache = {}
+            self._last_image_segments = cache
+        return cache
+
+    @staticmethod
+    def _stream_cache_key(request) -> str:
+        return (
+            request.query.get("stream_key")
+            or request.query.get("orig_url")
+            or request.query.get("d")
+            or ""
+        )
+
+    def _remember_image_segment(self, request, body: bytes) -> None:
+        key = self._stream_cache_key(request)
+        if not key or not body:
+            return
+        cache = self._image_segment_cache()
+        if len(cache) >= 8 and key not in cache:
+            cache.pop(next(iter(cache)))
+        cache[key] = body
+
+    def _cached_image_segment(self, request, stream_url: str) -> bytes | None:
+        key = self._stream_cache_key(request)
+        if not key:
+            return None
+        body = self._image_segment_cache().get(key)
+        if body and not self._is_valid_ts(body):
+            return None
+        return body
+
+    @classmethod
+    async def _blank_ts_segment(cls, seconds: int = 6) -> bytes | None:
+        """Generate (once) a decodable black-video/silent-audio TS chunk."""
+        import shutil
+        import tempfile
+
+        seconds = max(2, min(int(seconds), 10))
+        cached = cls._BLANK_TS_CACHE.get(seconds)
+        if cached is not None:
+            return cached
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None
+        try:
+            with tempfile.TemporaryDirectory(prefix="blank-ts-") as temp_dir:
+                out = os.path.join(temp_dir, "blank.ts")
+                command = [
+                    ffmpeg, "-v", "error",
+                    "-f", "lavfi", "-i", f"color=c=black:s=640x360:r=25:d={seconds}",
+                    "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={seconds}",
+                    "-shortest",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-pix_fmt", "yuv420p", "-g", "25",
+                    "-c:a", "aac", "-b:a", "48k",
+                    "-f", "mpegts", "-y", out,
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    _, error = await asyncio.wait_for(process.communicate(), timeout=20)
+                except BaseException:
+                    if process.returncode is None:
+                        process.kill()
+                        await process.communicate()
+                    raise
+                if process.returncode != 0 or not os.path.exists(out):
+                    logger.warning(
+                        "Blank TS filler generation failed: %s",
+                        (error or b"")[:200],
+                    )
+                    return None
+                with open(out, "rb") as handle:
+                    data = handle.read()
+        except Exception as exc:
+            logger.warning("Blank TS filler generation error: %r", exc)
+            return None
+        if not cls._is_valid_ts(data):
+            return None
+        cls._BLANK_TS_CACHE[seconds] = data
+        return data
+
+    async def _unrecoverable_segment_response(self, request, stream_url: str, reason: str):
+        """Keep the player alive when a segment cannot be recovered upstream."""
+        segment_name = stream_url.split("/")[-1].split("?")[0][:80]
+        headers = {
+            "Content-Type": "video/mp2t",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range, Content-Type",
+            "Cache-Control": "no-transform",
+            "Content-Encoding": "identity",
+        }
+        cached = self._cached_image_segment(request, stream_url)
+        if cached:
+            logger.warning(
+                "Serving last good image segment as filler (%s): %s",
+                reason,
+                segment_name,
+            )
+            headers["Content-Length"] = str(len(cached))
+            return web.Response(body=cached, status=200, headers=headers)
+        blank = await self._blank_ts_segment(6)
+        if blank:
+            logger.warning(
+                "Serving blank TS filler (%s): %s",
+                reason,
+                segment_name,
+            )
+            headers["Content-Length"] = str(len(blank))
+            return web.Response(body=blank, status=200, headers=headers)
+        return web.Response(status=204, headers={"Access-Control-Allow-Origin": "*"})
 
     async def handle_ts_segment(self, request):
         """Gestisce richieste per segmenti .ts"""
@@ -493,16 +638,29 @@ class HLSProxyStreamingMixin:
 
     @staticmethod
     def _segment_token_expiry(stream_url: str) -> float | None:
-        """Epoch seconds from a signed URL's e= parameter, if any."""
+        """Epoch seconds from a signed URL's e= param or /hls/p/<epoch>/ path."""
         try:
             query = urllib.parse.urlsplit(stream_url).query
         except (TypeError, ValueError):
             return None
         values = urllib.parse.parse_qs(query).get("e")
-        if not values or not values[0].isdigit():
-            return None
-        value = int(values[0])
-        return value / 1000.0 if value > 10_000_000_000 else float(value)
+        if values and values[0].isdigit():
+            value = int(values[0])
+            return value / 1000.0 if value > 10_000_000_000 else float(value)
+        m = _HLS_PATH_TOKEN_RE.match(stream_url or "")
+        if m:
+            value = int(m.group(2))
+            return value / 1000.0 if value > 10_000_000_000 else float(value)
+        return None
+
+    @staticmethod
+    def _swap_hls_path_token(target_url: str, fresh_master_url: str) -> str | None:
+        """Swap /hls/p/<exp>/<sig>/ prefix from a fresh master onto a segment/sub-playlist."""
+        m_old = _HLS_PATH_TOKEN_RE.match(target_url or "")
+        m_new = _HLS_PATH_TOKEN_RE.match(fresh_master_url or "")
+        if m_old and m_new:
+            return m_new.group(1) + m_old.group(3)
+        return None
 
     @staticmethod
     def _fresh_segment_url(refreshed: dict, seg_filename: str, stream_url: str) -> str | None:
@@ -520,6 +678,9 @@ class HLSProxyStreamingMixin:
                 abs_url = urllib.parse.urljoin(m_url, line)
                 if abs_url.rsplit("/", 1)[-1].split("?")[0] == seg_filename:
                     return abs_url
+        swapped = HLSProxyStreamingMixin._swap_hls_path_token(stream_url, master_url)
+        if swapped:
+            return swapped
         # Tokenized HLS where only the playlist query changed.
         if master_url and "?" in master_url:
             return stream_url.split("?", 1)[0] + "?" + master_url.split("?", 1)[1]
@@ -535,7 +696,8 @@ class HLSProxyStreamingMixin:
         now = time.time()
         if expiry is None or expiry <= now or expiry - now > _TOKEN_REFRESH_MARGIN_SECONDS:
             return
-        if now - getattr(self, "_renewed_cdn_token_atimes", {}).get(stream_key, 0.0) < _TOKEN_REFRESH_COOLDOWN_SECONDS:
+        cooldown = 30.0 if _HLS_PATH_TOKEN_RE.match(stream_url or "") else _TOKEN_REFRESH_COOLDOWN_SECONDS
+        if now - getattr(self, "_renewed_cdn_token_atimes", {}).get(stream_key, 0.0) < cooldown:
             return
         tasks = getattr(self, "_cdn_refresh_tasks", None)
         if tasks is None:
@@ -557,8 +719,16 @@ class HLSProxyStreamingMixin:
         task.add_done_callback(_drop)
 
     def _store_cdn_token(self, stream_key, old_url, new_url, label) -> None:
-        old_base_dir = old_url.rsplit("/", 1)[0] + "/"
-        new_base_dir = new_url.rsplit("/", 1)[0] + "/"
+        m_old = _HLS_PATH_TOKEN_RE.match(old_url or "")
+        m_new = _HLS_PATH_TOKEN_RE.match(new_url or "")
+        if m_old and m_new:
+            old_base_dir, new_base_dir = m_old.group(1), m_new.group(1)
+        else:
+            old_base_dir = old_url.rsplit("/", 1)[0] + "/"
+            new_base_dir = new_url.rsplit("/", 1)[0] + "/"
+        prev = getattr(self, "_renewed_cdn_tokens", {}).get(stream_key)
+        if prev and old_base_dir == prev[1]:
+            old_base_dir = prev[0]
         new_qs = "?" + new_url.split("?", 1)[1] if "?" in new_url else ""
         self._renewed_cdn_tokens[stream_key] = (old_base_dir, new_base_dir, new_qs)
         self._renewed_cdn_token_atimes[stream_key] = time.time()
@@ -824,6 +994,7 @@ class HLSProxyStreamingMixin:
                         response_headers.pop("Accept-Ranges", None)
                         # Full buffered body: always 200. Echoing an upstream 206
                         # without Content-Range is malformed and stalls ffmpeg.
+                        self._remember_image_segment(request, unwrapped)
                         return web.Response(body=unwrapped, status=200, headers=response_headers)
                     # Unwrap failed or not a TS: static ad/placeholder banner,
                     # or corrupt payload. NEVER forward it as video (green screen).
@@ -867,6 +1038,7 @@ class HLSProxyStreamingMixin:
                         response_headers.pop("Accept-Ranges", None)
                         # Full buffered body: always 200. Echoing an upstream 206
                         # without Content-Range is malformed and stalls ffmpeg.
+                        self._remember_image_segment(request, unwrapped)
                         return web.Response(body=unwrapped, status=200, headers=response_headers)
                     logger.warning(
                         "Dropped non-video static image segment for %s (%d bytes, no TS sync byte)",
@@ -952,7 +1124,7 @@ class HLSProxyStreamingMixin:
             resp = await curl_s.get(
                 final_curl_request_url(stream_url),
                 headers=prepare_curl_headers(stream_url, headers),
-                proxies={"http": session_proxy, "https": session_proxy} if session_proxy else None,
+                proxies=_config.get_curl_proxy_map(session_proxy),
                 verify=not disable_ssl,
                 timeout=15,
                 stream=True,
@@ -988,6 +1160,7 @@ class HLSProxyStreamingMixin:
                 raise ValueError()
         except ValueError:
             return web.Response(status=400, text="Invalid DUAL video track")
+        prefetch_stream = stream_key or request.query.get("stream_key", "")
         is_dual_prefetch = request.headers.get(dual_prefetch.PREFETCH_HEADER) == "1"
         if dual_video_track and is_hls_segment_request and not is_dual_prefetch:
             segment_key = request.query.get("d", "")
@@ -1006,7 +1179,7 @@ class HLSProxyStreamingMixin:
                 }
                 if content_range:
                     cached_headers["Content-Range"] = content_range
-                dual_prefetch.schedule_after(segment_key, dual_video_track, self._loopback_base(request))
+                dual_prefetch.schedule_after(segment_key, dual_video_track, self._loopback_base(request), stream=prefetch_stream)
                 return web.Response(body=body, status=status, headers=cached_headers)
         if bypass_warp is None:
             bypass_warp = request.query.get("warp", "").lower() == "off"
@@ -1345,9 +1518,8 @@ class HLSProxyStreamingMixin:
                 is_special_cdn,
                 HAS_CURL_CFFI,
             )
-            # Bounded read gap: a stalled CDN connection aborts in 10s instead
-            # of hanging until the total timeout (players retry well before).
-            segment_timeout = ClientTimeout(total=30, connect=10, sock_connect=10, sock_read=10)
+            # Bounded read gap: 20s allows high-bitrate 1080p50 segments (~8MB) to complete without premature timeouts.
+            segment_timeout = ClientTimeout(total=45, connect=10, sock_connect=10, sock_read=20)
 
             if use_curl_cffi:
                 logger.info(
@@ -1366,12 +1538,9 @@ class HLSProxyStreamingMixin:
                     curl_headers = prepare_curl_headers(stream_url, headers)
 
 
-                    curl_proxies = None
                     logger.debug(f"🚀 [curl_cffi] Sending headers for {stream_url[:50]}: {curl_headers}")
 
-                    curl_proxies = None
-                    if session_proxy:
-                        curl_proxies = {"http": session_proxy, "https": session_proxy}
+                    curl_proxies = _config.get_curl_proxy_map(session_proxy)
 
                     final_curl_url = final_curl_request_url(stream_url)
 
@@ -1580,6 +1749,92 @@ class HLSProxyStreamingMixin:
                 content_type = resp.headers.get("content-type", "").lower()
 
                 if resp.status not in [200, 206]:
+                    segment_short = stream_url.split("/")[-1].split("?")[0][:80]
+                    image_segment = self._is_image_url(stream_url) or content_type.startswith("image/")
+
+                    if resp.status in _RATE_LIMIT_STATUSES:
+                        # 429/530 from TikTok's image CDN is a short rate-limit
+                        # window, not a dead chunk. Relaying it to the player
+                        # aborts the whole HLS session (VLC: "Failed to create
+                        # demuxer"), so absorb it with a bounded backoff.
+                        attempts = getattr(request, "_rate_limit_attempts", 0)
+                        if attempts < len(_RATE_LIMIT_RETRY_DELAYS):
+                            delay = _RATE_LIMIT_RETRY_DELAYS[attempts]
+                            retry_after = resp.headers.get("Retry-After")
+                            if retry_after:
+                                try:
+                                    delay = min(max(float(retry_after), 0.5), _RATE_LIMIT_MAX_DELAY)
+                                except (TypeError, ValueError):
+                                    pass
+                            request._rate_limit_attempts = attempts + 1
+                            logger.info(
+                                "⏳ Upstream %d for %s; retrying in %.1fs (%d/%d)",
+                                resp.status,
+                                segment_short,
+                                delay,
+                                attempts + 1,
+                                len(_RATE_LIMIT_RETRY_DELAYS),
+                            )
+                            try:
+                                resp.release()
+                            except Exception:
+                                pass
+                            await asyncio.sleep(delay)
+                            return await self._proxy_stream(
+                                request,
+                                stream_url,
+                                stream_headers,
+                                bypass_warp=bypass_warp,
+                                forced_proxy=forced_proxy,
+                                force_direct=force_direct,
+                                extractor_key=extractor_key,
+                                stream_key=stream_key,
+                            )
+                        if is_hls_segment_request and image_segment:
+                            logger.warning(
+                                "Rate-limited image segment (%d) after retries: %s",
+                                resp.status,
+                                segment_short,
+                            )
+                            return await self._unrecoverable_segment_response(
+                                request, stream_url, f"upstream {resp.status}"
+                            )
+
+                    if (
+                        is_hls_segment_request
+                        and image_segment
+                        and resp.status in _DEAD_IMAGE_STATUSES
+                    ):
+                        # Chunks are signed once at upload: re-extracting cannot
+                        # resurrect this one. Retry once (transient WAF hiccup),
+                        # then let the player skip the gap instead of dying.
+                        attempts = getattr(request, "_dead_image_attempts", 0)
+                        if attempts < 1:
+                            request._dead_image_attempts = attempts + 1
+                            try:
+                                resp.release()
+                            except Exception:
+                                pass
+                            await asyncio.sleep(0.5)
+                            return await self._proxy_stream(
+                                request,
+                                stream_url,
+                                stream_headers,
+                                bypass_warp=bypass_warp,
+                                forced_proxy=forced_proxy,
+                                force_direct=force_direct,
+                                extractor_key=extractor_key,
+                                stream_key=stream_key,
+                            )
+                        logger.warning(
+                            "Dead image segment (%d) after retry: %s",
+                            resp.status,
+                            segment_short,
+                        )
+                        return await self._unrecoverable_segment_response(
+                            request, stream_url, f"upstream {resp.status}"
+                        )
+
                     if resp.status == 403:
                         # Cloudflare can reject aiohttp's TLS fingerprint even
                         # through WARP. Probe once with browser impersonation;
@@ -1656,6 +1911,12 @@ class HLSProxyStreamingMixin:
                         )
                         if re_response:
                             return re_response
+                    if resp.status == 410 and is_hls_segment_request:
+                        re_response = await self._reextract_and_retry_segment(
+                            request, stream_url, headers, bypass_warp, forced_proxy, force_direct, disable_ssl
+                        )
+                        if re_response:
+                            return re_response
                     if is_special_cdn and resp.status == 403 and not goto_manifest_processing:
                         retry_result = await self._retry_special_cdn_request(
                             request_target,
@@ -1674,7 +1935,7 @@ class HLSProxyStreamingMixin:
                                 status=retry_result["status"],
                                 headers=retry_headers,
                             )
-                    if resp.status in (403, 404) and ("manifest.m3u8" in request.path or "playlist" in request.path):
+                    if resp.status in (403, 404, 410) and ("manifest.m3u8" in request.path or "playlist" in request.path):
                         # Expired signed manifest tokens (tim-streams, streamfree
                         # etc.) come back as 404 too, not only 403.
                         # Premium playlist tokens are short-lived and IP-bound:
@@ -1784,6 +2045,7 @@ class HLSProxyStreamingMixin:
                                 if coalesce_future is not None and resp.status == 200:
                                     coalesce_future.set_result((unwrapped, dict(img_headers)))
                                 # Full buffered body: always 200, never echo 206.
+                                self._remember_image_segment(request, unwrapped)
                                 return web.Response(body=unwrapped, status=200, headers=img_headers)
                             logger.warning(
                                 "Dropped non-video static image segment (%d bytes, no TS sync byte) [%s]",
@@ -1892,6 +2154,24 @@ class HLSProxyStreamingMixin:
 
                 if manifest_content:
                     logger.info(f"📄 HLS manifest detected: {stream_url}")
+                    # An empty media playlist (zero segments) is a temporary
+                    # upstream edge glitch: relaying it as 200 kills the
+                    # session on strict players (VLC: "playlist Start/End 0/0").
+                    # 503 makes the player retry the fetch instead.
+                    if "#EXT-X-STREAM-INF" not in manifest_content and "#EXTINF" not in manifest_content:
+                        logger.warning(
+                            "Empty media playlist from upstream, returning 503: %s [%s]",
+                            stream_url,
+                            log_context(session_proxy or forced_proxy),
+                        )
+                        return web.Response(
+                            status=503,
+                            text="Upstream returned an empty playlist, retry",
+                            headers={
+                                "Content-Type": "text/plain; charset=utf-8",
+                                "Access-Control-Allow-Origin": "*",
+                            },
+                        )
                     if is_premium_manifest:
                         manifest_content = decrypt_premium_playlist(manifest_content, stream_url)
                     proxy_base = get_public_base_url(request)
@@ -1922,6 +2202,7 @@ class HLSProxyStreamingMixin:
                         stream_key=stream_key or request.query.get("stream_key"),
                         max_res=self._request_forces_max_res(request, extractor_key, "hls"),
                         dual_video_track=dual_video_track,
+                        external_subtitles=extractor_subtitles.lookup(stream_key),
                     )
                     return web.Response(text=rewritten, headers={
                         "Content-Type": "application/vnd.apple.mpegurl",
@@ -2080,9 +2361,9 @@ class HLSProxyStreamingMixin:
                         return web.Response(status=502, text="Invalid DUAL fMP4 segment", headers={"Access-Control-Allow-Origin": "*"})
                     if is_hls_segment_request and response_status == 200:
                         segment_key = request.query.get("d", "")
-                        dual_prefetch.store(segment_key, dual_video_track, content_bytes)
+                        dual_prefetch.store(segment_key, dual_video_track, content_bytes, stream=prefetch_stream)
                         if not is_dual_prefetch:
-                            dual_prefetch.schedule_after(segment_key, dual_video_track, self._loopback_base(request))
+                            dual_prefetch.schedule_after(segment_key, dual_video_track, self._loopback_base(request), stream=prefetch_stream)
 
                 response_headers = {}
 
@@ -2345,7 +2626,10 @@ class HLSProxyStreamingMixin:
             if not refreshed or not refreshed.get("destination_url"):
                 return None
 
-            new_stream_url = refreshed["destination_url"]
+            new_stream_url = (
+                self._swap_hls_path_token(stream_url, refreshed["destination_url"])
+                or refreshed["destination_url"]
+            )
             new_headers = refreshed.get("request_headers") or headers
             logger.info(
                 "✅ [Manifest Recovered] Re-extraction succeeded: %s -> %s",
@@ -2883,8 +3167,8 @@ class HLSProxyStreamingMixin:
             fetch_elapsed = time.monotonic() - fetch_started_at
 
             if init_content and init_cache_key and cached_init is None:
-                if len(init_cache) > 50:
-                    init_cache.clear()
+                if len(init_cache) >= 12:
+                    init_cache.pop(next(iter(init_cache)), None)
                 init_cache[init_cache_key] = init_content
 
             if init_content is None and init_url and not skip_init:
@@ -2935,15 +3219,19 @@ class HLSProxyStreamingMixin:
                 # Decrypt in thread pool to avoid blocking event loop
                 loop = asyncio.get_event_loop()
                 decrypt_started_at = time.monotonic()
-                combined_content = await loop.run_in_executor(
-                    _CLEARKEY_EXECUTOR,
-                    decrypt_segment,
-                    init_content,
-                    segment_content,
-                    key_id,
-                    key,
-                    skip_init,
-                )
+                # Weight the budget by the real size: 4K chunks queue while
+                # 1080p ones still run in parallel.
+                size = len(segment_content) + (len(init_content) if init_content else 0)
+                async with self._drm_slot(size):
+                    combined_content = await loop.run_in_executor(
+                        _CLEARKEY_EXECUTOR,
+                        decrypt_segment,
+                        init_content,
+                        segment_content,
+                        key_id,
+                        key,
+                        skip_init,
+                    )
                 decrypt_elapsed = time.monotonic() - decrypt_started_at
 
             # Serve raw decrypted fMP4.  DASH uses `.m4s` for both tracks, so

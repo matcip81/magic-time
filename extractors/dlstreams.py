@@ -41,7 +41,7 @@ _VIDEO_PROBE_TIMEOUT = 6.0
 # Player health (see _player_rank). A live player that downloads its segment
 # in most of its duration stutters; a delayed one is still watchable.
 MAX_LIVE_LAG_SECONDS = 120.0
-MAX_SEGMENT_LOAD_RATIO = 0.75
+MAX_SEGMENT_LOAD_RATIO = 1.5
 _VIDEO_PROBE_MARKERS = (
     "error while decoding",
     "top block unavailable",
@@ -65,6 +65,8 @@ PREMIUM_PLAYLIST_RE = re.compile(
 )
 PREMIUM_TOKEN_PATH = "/api/playlist-token"
 PREMIUM_TOKEN_DEFAULT_ORIGIN = "https://dembed.st"
+# The edge answers only these Origins; anything else makes the token request fail.
+PREMIUM_TOKEN_ORIGINS = frozenset({PREMIUM_TOKEN_DEFAULT_ORIGIN, "https://dlive.sx"})
 PREMIUM_TOKEN_DEFAULT_TTL = 120.0
 PREMIUM_TOKEN_MIN_TTL = 20.0
 # Renew early: the edge can reject a token a moment before its nominal expiry.
@@ -157,7 +159,9 @@ def premium_token_origin(headers: dict = None, url: str = "") -> str:
             continue
         parsed = urlparse(str(value))
         if parsed.scheme in ("http", "https") and parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}"
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            if origin in PREMIUM_TOKEN_ORIGINS:
+                return origin
     return PREMIUM_TOKEN_DEFAULT_ORIGIN
 
 
@@ -187,7 +191,8 @@ async def _premium_curl_get(
 
     kwargs = {"impersonate": "chrome", "timeout": timeout}
     if proxy:
-        kwargs["proxy"] = str(proxy).replace("socks5h://", "socks5://")
+        kwargs["proxy"] = _cfg.get_curl_proxy_url(proxy) or str(proxy)
+    kwargs.update(_cfg.get_curl_ipv4_options(None))
     try:
         from curl_cffi.requests import AsyncSession
 
@@ -195,7 +200,7 @@ async def _premium_curl_get(
             resp = await curl_session.get(url, headers=headers)
             return resp.status_code, resp.text or ""
     except Exception as exc:
-        logger.debug("DLStreams: curl_cffi fetch of %s failed: %s", url, exc)
+        logger.warning("DLStreams: curl_cffi fetch of %s failed: %s", url, exc)
         return 0, ""
 
 
@@ -242,6 +247,7 @@ async def premium_playlist_token(
                 token_query += f"&tk={urllib.parse.quote(ticket)}"
             token_url = f"{edge}{PREMIUM_TOKEN_PATH}?{token_query}"
             data = None
+            rejected_auth = False
             async with session.get(
                 token_url,
                 headers=token_headers,
@@ -250,6 +256,8 @@ async def premium_playlist_token(
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
                 else:
+                    if resp.status in (401, 403):
+                        rejected_auth = True
                     logger.debug(
                         "DLStreams: premium token for %s -> HTTP %s", slug, resp.status
                     )
@@ -260,11 +268,21 @@ async def premium_playlist_token(
                 )
                 if status == 200 and body:
                     data = json.loads(body)
+                elif status in (401, 403):
+                    rejected_auth = True
             if data is None:
-                return cached[0] if cached else None
+                if rejected_auth or not cached or cached[1] <= now:
+                    _premium_tokens.pop(key, None)
+                    if rejected_auth and ticket:
+                        _premium_tickets.pop(key, None)
+                    return None
+                return cached[0]
         except Exception as exc:
             logger.debug("DLStreams: premium token for %s failed: %s", slug, exc)
-            return cached[0] if cached else None
+            if cached and cached[1] > now:
+                return cached[0]
+            _premium_tokens.pop(key, None)
+            return None
 
         token = str((data or {}).get("token") or "").strip()
         if not token:
@@ -341,16 +359,24 @@ def _decode_barecrop_econfig(enc: str) -> str | None:
     except Exception:
         return None
 
+async def _fetch_stream_page(session, url: str, headers: dict, timeout: float) -> tuple[int, str]:
+    """Fetch one player page; return (status, html) without raising on 4xx/5xx."""
+    async with session.get(url, headers=headers, timeout=timeout) as resp:
+        if resp.status != 200:
+            return resp.status, ""
+        return resp.status, await resp.text()
+
+
 class DLStreamsExtractor(BaseExtractor):
     """Extractor for daddy live / dlstreams streams."""
 
     # 7 players x slow container network: one candidate can spend ~18s
     # (6s page + 6s iframe + 6s probe), so 20s was gone after the first player.
     # 40s covers a couple of candidates and still fits REQUEST_TIMEOUT_TOTAL.
-    EXTRACT_BUDGET_SECONDS = 40.0
+    EXTRACT_BUDGET_SECONDS = 60.0
     # The Turnstile solver may cold-start Chromium (up to ~60s for two attempts).
     REQUEST_TIMEOUT_TOTAL = 120
-    CANDIDATE_TIMEOUT_SECONDS = 6
+    CANDIDATE_TIMEOUT_SECONDS = 15
     # No resolved-URL cache and no host backoff: the extractor endpoint answers
     # with a redirect to the stable /proxy manifest URL, so manifest reloads go
     # to the proxy and the extractor runs once per playback (plus 403 re-extracts).
@@ -367,7 +393,7 @@ class DLStreamsExtractor(BaseExtractor):
     # of a few seconds (WARP/CDN hiccup) must not move playback to another player.
     PIN_RETRIES = 2
     PIN_RETRY_DELAY = 2.0
-    PIN_ATTEMPT_BUDGET = 6.0
+    PIN_ATTEMPT_BUDGET = 15.0
 
     def __init__(self, request_headers: dict = None, proxies: list = None, bypass_warp: bool = False):
         super().__init__(request_headers or {}, proxies, extractor_name="dlstreams", bypass_warp=bypass_warp)
@@ -384,8 +410,9 @@ class DLStreamsExtractor(BaseExtractor):
         self.bypass_warp_active = bypass_warp
         self._inflight_extract_tasks: dict = {}
 
-    def _pin_player(self, channel_id: str, candidate: str) -> None:
-        self._player_preference[(channel_id, self._route_key())] = (candidate, time.monotonic())
+    def _pin_player(self, channel_id: str, candidate: str, requested_player: str = "") -> None:
+        key = (channel_id, requested_player or "", self._route_key())
+        self._player_preference[key] = (candidate, time.monotonic())
 
     def _route_key(self) -> tuple:
         return (self._forced_proxy, self._force_direct, self.bypass_warp_active)
@@ -404,7 +431,9 @@ class DLStreamsExtractor(BaseExtractor):
         # mid-playback changes the media sequence, the PIDs and the parameter
         # sets, which players report as "media sequence changed unexpectedly"
         # plus "non-existing SPS/PPS" and a frozen/green picture.
-        pinned = (self._player_preference.get((channel_id, self._route_key())) or (None,))[0]
+        pinned = (self._player_preference.get((channel_id, requested_player, self._route_key())) or (None,))[0]
+        if not pinned and not requested_player:
+            pinned = (self._player_preference.get((channel_id, "", self._route_key())) or (None,))[0]
         if (
             pinned in players
             and players[0] != pinned
@@ -471,18 +500,16 @@ class DLStreamsExtractor(BaseExtractor):
 
     def _build_player_urls(self, channel_id: str) -> list[str]:
         origin = self.entry_origin.rstrip("/")
-        # The xstream player ("cast") is tried first: it is plain HTTP and works
-        # on datacenter IPs, while the premium player ("stream") rejects them
-        # with 403. The decode probe still validates every candidate and the
-        # caller tries the next player when the pinned one is dead.
+        # Prioritize non-Turnstile players (/player/, /cast/, /hub/, /casting/, /plus/)
+        # before /stream/ and /watch/ (dembed.st Turnstile often stalls 60s+).
         return [
+            f"{origin}/player/stream-{channel_id}.php",
             f"{origin}/cast/stream-{channel_id}.php",
+            f"{origin}/hub/stream-{channel_id}.php",
+            f"{origin}/casting/stream-{channel_id}.php",
+            f"{origin}/plus/stream-{channel_id}.php",
             f"{origin}/stream/stream-{channel_id}.php",
             f"{origin}/watch/stream-{channel_id}.php",
-            f"{origin}/plus/stream-{channel_id}.php",
-            f"{origin}/casting/stream-{channel_id}.php",
-            f"{origin}/player/stream-{channel_id}.php",
-            f"{origin}/hub/stream-{channel_id}.php",
         ]
 
     @staticmethod
@@ -761,8 +788,8 @@ class DLStreamsExtractor(BaseExtractor):
 
     async def _solve_premium_ticket(
         self, page_url: str, parent_url: str | None = None
-    ) -> str | None:
-        """Solve Turnstile on the premium player and return its ticket."""
+    ) -> dict | None:
+        """Solve Turnstile on the premium player and return the full solution dict."""
         if str(os.getenv("DLSTREAMS_TURNSTILE_SOLVER", "1")).strip().lower() in {"0", "off", "false", "no"}:
             return None
         try:
@@ -770,10 +797,16 @@ class DLStreamsExtractor(BaseExtractor):
         except Exception as e:
             logger.debug("DLStreams: premium solver unavailable: %s", e)
             return None
+        proxy = _cfg.get_solver_proxy_url(getattr(self, "_session_proxy", None))
+        logger.debug(
+            "DLStreams: premium solver via %s (token route %s)",
+            proxy,
+            getattr(self, "_session_proxy", None),
+        )
         try:
             solution = await solve_premium_ticket(
                 page_url,
-                proxy=getattr(self, "_session_proxy", None),
+                proxy=proxy,
                 parent_url=parent_url,
             )
         except Exception as e:
@@ -782,7 +815,7 @@ class DLStreamsExtractor(BaseExtractor):
         if not solution or not solution.get("success") or not solution.get("ticket"):
             return None
         logger.info("DLStreams: premium ticket obtained for %s", page_url)
-        return solution["ticket"]
+        return solution
 
     async def _solve_gated_player(
         self, page_url: str, parent_url: str | None = None
@@ -800,10 +833,16 @@ class DLStreamsExtractor(BaseExtractor):
         except Exception as e:
             logger.debug("DLStreams: Turnstile solver unavailable: %s", e)
             return None
+        proxy = _cfg.get_solver_proxy_url(getattr(self, "_session_proxy", None))
+        logger.debug(
+            "DLStreams: player solver via %s (playback route %s)",
+            proxy,
+            getattr(self, "_session_proxy", None),
+        )
         try:
             solution = await solve_player_stream(
                 page_url,
-                proxy=getattr(self, "_session_proxy", None),
+                proxy=proxy,
                 parent_url=parent_url,
             )
         except Exception as e:
@@ -821,6 +860,80 @@ class DLStreamsExtractor(BaseExtractor):
         if not stream_url:
             return None
         return stream_url, solution.get("_solver_user_agent")
+
+    async def _premium_token_or_solver(
+        self,
+        session,
+        stream_url: str,
+        playback_headers: dict,
+        iframe_src: str,
+        parent_url: str | None,
+        deadline: float,
+    ) -> tuple[str, float]:
+        """Token without a ticket first; Turnstile only when the edge asks."""
+        tokenized = await self._with_premium_token(
+            session, stream_url, playback_headers
+        )
+        if tokenized != stream_url and "t=" in tokenized:
+            return tokenized, deadline
+        parts = premium_playlist_parts(stream_url)
+        if not parts:
+            return tokenized, deadline
+        premium_ticket = None
+        route = getattr(self, "last_used_proxy", None) or "direct"
+        ticket_key = (
+            parts[0],
+            parts[1],
+            route,
+        )
+        cached_ticket = _premium_tickets.get(ticket_key)
+        if cached_ticket and cached_ticket[1] > time.monotonic():
+            tokenized_cached = await self._with_premium_token(
+                session, stream_url, playback_headers, ticket=cached_ticket[0]
+            )
+            if tokenized_cached != stream_url and "t=" in tokenized_cached:
+                return tokenized_cached, deadline
+            _premium_tickets.pop(ticket_key, None)
+        solve_started = time.monotonic()
+        # The embedding player page: loading dembed.st directly serves a
+        # stub without the Turnstile widget.
+        solution = await self._solve_premium_ticket(
+            iframe_src, parent_url=parent_url
+        )
+        # Chromium runs outside the extraction budget: hand the remaining
+        # work the time the solver consumed.
+        deadline += time.monotonic() - solve_started
+        if solution:
+            premium_ticket = solution.get("ticket")
+            solver_ua = solution.get("_solver_user_agent")
+            if solver_ua:
+                playback_headers["User-Agent"] = solver_ua
+            if premium_ticket:
+                _premium_tickets[ticket_key] = (
+                    premium_ticket,
+                    _premium_ticket_deadline(premium_ticket),
+                )
+            token = solution.get("token")
+            k = solution.get("k")
+            ttl = float(solution.get("ttl") or 0) or PREMIUM_TOKEN_DEFAULT_TTL
+            if token:
+                _premium_tokens[ticket_key] = (
+                    token,
+                    time.monotonic() + max(PREMIUM_TOKEN_MIN_TTL, ttl) * PREMIUM_TOKEN_RENEW_FRACTION,
+                )
+                if k:
+                    try:
+                        if len(_premium_segment_keys) >= _PREMIUM_SEGMENT_KEYS_MAX:
+                            _premium_segment_keys.pop(next(iter(_premium_segment_keys)))
+                        _premium_segment_keys[token] = _b64url_decode(k)
+                    except Exception as e:
+                        logger.debug("DLStreams: failed decoding segment key: %s", e)
+        return (
+            await self._with_premium_token(
+                session, stream_url, playback_headers, ticket=premium_ticket
+            ),
+            deadline,
+        )
 
     async def _fetch_playlist(
         self, session, url: str, headers: dict, timeout: float
@@ -849,10 +962,11 @@ class DLStreamsExtractor(BaseExtractor):
         status, body = await _premium_curl_get(
             url, curl_headers, timeout, getattr(self, "_session_proxy", None)
         )
+        logger.info("DLStreams: _fetch_playlist %s -> status=%s body_len=%d", url, status, len(body or ""))
         return status, (body if status == 200 else "")
 
     async def _is_stream_alive(
-        self, session, stream_url: str, headers: dict, budget: float | None = None
+        self, session, stream_url: str, headers: dict, budget: float | None = None, is_requested: bool = False
     ) -> bool:
         """Validate the full chain: master -> variant -> first segment (+ AES key).
 
@@ -886,42 +1000,44 @@ class DLStreamsExtractor(BaseExtractor):
                 session, stream_url, headers, _timeout(10)
             )
             if status != 200:
-                logger.debug("DLStreams: validation of %s -> HTTP %s", stream_url, status)
+                logger.info("DLStreams: validation of %s -> HTTP %s (headers: %s)", stream_url, status, headers)
                 return False
             if "#EXTM3U" not in master[:8000] and "#EXT-X-" not in master[:8000]:
-                logger.debug("DLStreams: validation of %s -> not a playlist", stream_url)
+                logger.info("DLStreams: validation of %s -> not a playlist (%s)", stream_url, master[:200])
                 return False
             current_url, current_body = stream_url, master
             # Master -> variant (media playlists contain #EXTINF, masters don't)
             if "#EXTINF" not in master:
                 variant = self._first_media_uri(master, stream_url, want_playlist=True)
                 if not variant:
-                    logger.debug("DLStreams: validation of %s -> no variant found", stream_url)
+                    logger.info("DLStreams: validation of %s -> no variant found", stream_url)
                     return False
                 variant = await self._with_premium_token(session, variant, headers)
                 status, current_body = await self._fetch_playlist(
                     session, variant, headers, _timeout(8)
                 )
                 if status != 200:
-                    logger.debug("DLStreams: validation variant %s -> HTTP %s", variant, status)
+                    logger.info("DLStreams: validation variant %s -> HTTP %s", variant, status)
                     return False
                 current_url = variant
                 if "#EXTM3U" not in current_body[:8000]:
+                    logger.info("DLStreams: validation variant %s not m3u", variant)
                     return False
             current_body = decrypt_premium_playlist(current_body, current_url)
             # Variant -> segment. Do not use Range for a TS video probe: an
             # audio-only prefix cannot establish whether video exists later.
             segment = self._first_media_uri(current_body, current_url, want_playlist=False)
             if not segment:
-                logger.debug("DLStreams: validation of %s -> no segments listed", stream_url)
+                logger.info("DLStreams: validation of %s -> no segments listed in %s", stream_url, current_body[:200])
                 return False
             encrypted = bool(re.search(r'#EXT-X-KEY:[^\n]*METHOD=(?!NONE\b)', current_body))
             probe_headers = {k: v for k, v in headers.items() if k.lower() != "range"}
             if encrypted:
                 probe_headers["Range"] = "bytes=0-4095"
             try:
+                probe_timeout = _timeout(4 if premium_playlist_parts(stream_url) is not None else 12)
                 segment_ok = await self._segment_carries_video(
-                    session, segment, probe_headers, _timeout(12), encrypted=encrypted
+                    session, segment, probe_headers, probe_timeout, encrypted=encrypted
                 )
             except asyncio.TimeoutError:
                 # Premium segments live on the TikTok CDN: a slow probe is
@@ -933,6 +1049,7 @@ class DLStreamsExtractor(BaseExtractor):
                 )
                 segment_ok = True
             if not segment_ok:
+                logger.info("DLStreams: validation of %s -> segment not ok", stream_url)
                 return False
             # AES key, if the variant uses one
             key_match = re.search(r'#EXT-X-KEY:[^\n]*URI="([^"]+)"', current_body)
@@ -959,7 +1076,7 @@ class DLStreamsExtractor(BaseExtractor):
             self._last_validated_manifest = current_body or master
             return True
         except Exception as e:
-            logger.debug("DLStreams: validation of %s failed: %s", stream_url, e)
+            logger.warning("DLStreams: validation of %s failed: %s", stream_url, e, exc_info=True)
             return False
 
     def _build_result(self, stream_url: str, playback_headers: dict) -> Dict[str, Any]:
@@ -985,10 +1102,14 @@ class DLStreamsExtractor(BaseExtractor):
 
     async def _extract_directly(self, url: str, channel_id: str) -> Dict[str, Any] | None:
         """Fast path direct HTTP M3U8 extraction."""
+        self._sync_entry_origin_from_url(url)
         session = await self._get_session(url)
         seen_iframes: set[str] = set()
         
-        pin = self._player_preference.get((channel_id, self._route_key()))
+        requested_player = urlparse(url)._replace(query="", fragment="").geturl()
+        pin = self._player_preference.get((channel_id, requested_player, self._route_key()))
+        if not pin and not requested_player:
+            pin = self._player_preference.get((channel_id, "", self._route_key()))
         sticky = (
             pin[0] if pin and time.monotonic() - pin[1] <= self.PIN_STICKY_SECONDS else None
         )
@@ -1047,11 +1168,24 @@ class DLStreamsExtractor(BaseExtractor):
                 }
                 
                 logger.debug("DLStreams: GET stream page %s", candidate)
-                async with session.get(candidate, headers=headers, timeout=_timeout(self.CANDIDATE_TIMEOUT_SECONDS)) as resp:
-                    if resp.status != 200:
-                        logger.debug("DLStreams: candidate %s returned status %s", candidate, resp.status)
-                        continue
-                    html = await resp.text()
+                try:
+                    status, html = await _fetch_stream_page(
+                        session, candidate, headers,
+                        _timeout(self.CANDIDATE_TIMEOUT_SECONDS),
+                    )
+                except asyncio.TimeoutError:
+                    # The first page is the origin probe; retry once before
+                    # aborting, every candidate shares the same origin.
+                    if candidate_index or _remaining() < 8.0:
+                        raise
+                    logger.info("DLStreams: %s timed out, retrying once", candidate)
+                    status, html = await _fetch_stream_page(
+                        session, candidate, headers,
+                        _timeout(self.CANDIDATE_TIMEOUT_SECONDS),
+                    )
+                if status != 200:
+                    logger.debug("DLStreams: candidate %s returned status %s", candidate, status)
+                    continue
                 
                 # Extract player iframe src (support absolute, protocol-relative and relative URLs)
                 iframe_src = None
@@ -1223,51 +1357,47 @@ class DLStreamsExtractor(BaseExtractor):
                 # so hand over the tokenized URL (validation bundles it too).
                 # Only the premium player gates that token behind Turnstile;
                 # its ticket lasts hours, so Chrome opens on a cache miss only.
-                premium_ticket = None
                 premium_parts = premium_playlist_parts(stream_url)
                 if premium_parts and (
                     "dembed.st" in iframe_src or "premiumtv" in iframe_src
                 ):
-                    ticket_key = (
-                        premium_parts[0],
-                        premium_parts[1],
-                        getattr(self, "last_used_proxy", None) or "direct",
+                    # Token first: Chromium only starts when the edge asks for a
+                    # ticket, so a valid session never pays the solver cost.
+                    stream_url, deadline = await self._premium_token_or_solver(
+                        session,
+                        stream_url,
+                        playback_headers,
+                        iframe_src,
+                        candidate,
+                        deadline,
                     )
-                    cached_ticket = _premium_tickets.get(ticket_key)
-                    if cached_ticket and cached_ticket[1] > time.monotonic():
-                        premium_ticket = cached_ticket[0]
-                    else:
-                        solve_started = time.monotonic()
-                        # The embedding player page: loading dembed.st directly
-                        # serves a stub without the Turnstile widget.
-                        premium_ticket = await self._solve_premium_ticket(
-                            iframe_src, parent_url=candidate
-                        )
-                        # Chromium runs outside the extraction budget: hand the
-                        # remaining work the time the solver consumed.
-                        deadline += time.monotonic() - solve_started
-                        if premium_ticket:
-                            _premium_tickets[ticket_key] = (
-                                premium_ticket,
-                                _premium_ticket_deadline(premium_ticket),
-                            )
-                stream_url = await self._with_premium_token(
-                    session, stream_url, playback_headers, ticket=premium_ticket
-                )
+                else:
+                    stream_url = await self._with_premium_token(
+                        session, stream_url, playback_headers
+                    )
                 budget = _remaining()
                 if is_pin and not last_pin_try:
                     budget = min(budget, self.PIN_ATTEMPT_BUDGET)
+                is_requested = bool(requested_player and candidate == requested_player)
                 if not await self._is_stream_alive(
-                    session, stream_url, playback_headers, budget=budget
+                    session, stream_url, playback_headers, budget=budget, is_requested=is_requested
                 ):
                     logger.info("DLStreams: stream from %s is dead, trying next player", candidate)
                     pin_broken = is_pin and getattr(self, "_content_broken", False)
                     continue
                 lag, load_ratio = self._last_health
                 rank = self._player_rank(lag, load_ratio)
-                if candidate == sticky or (not rank[0] and rank[1] <= MAX_LIVE_LAG_SECONDS):
-                    logger.info("DLStreams: working stream found via %s", candidate)
-                    self._pin_player(channel_id, candidate)
+                is_requested = bool(requested_player and candidate == requested_player)
+                if (
+                    candidate == sticky
+                    or is_requested
+                    or (not rank[0] and rank[1] <= MAX_LIVE_LAG_SECONDS)
+                ):
+                    logger.info(
+                        "DLStreams: working stream found via %s (requested=%s, rank=%s)",
+                        candidate, is_requested, rank,
+                    )
+                    self._pin_player(channel_id, candidate, requested_player=requested_player)
                     return self._build_result(stream_url, playback_headers)
                 logger.info(
                     "DLStreams: %s alive but lag=%s load=%s, trying next player",
@@ -1290,17 +1420,14 @@ class DLStreamsExtractor(BaseExtractor):
                 
             except Exception as e:
                 logger.debug("DLStreams: direct extraction candidate %s failed: %s", candidate, e)
-                if candidate_index == 0 and not is_pin and isinstance(e, asyncio.TimeoutError):
-                    # Every candidate shares the dlive.sx origin: when the first
-                    # page does not answer, the others will not either.
-                    logger.warning("DLStreams: site page timed out, aborting candidate loop")
-                    break
+                if isinstance(e, asyncio.TimeoutError):
+                    logger.warning("DLStreams: candidate %s timed out, trying next candidate", candidate)
                 continue
 
         if fallback:
             _, candidate, stream_url, playback_headers, manifest = fallback
             logger.info("DLStreams: no ideal player, using best available %s", candidate)
-            self._pin_player(channel_id, candidate)
+            self._pin_player(channel_id, candidate, requested_player=requested_player)
             self._last_validated_manifest = manifest
             return self._build_result(stream_url, playback_headers)
         return None

@@ -61,6 +61,10 @@ _LANGUAGE_ALIASES = {
 }
 _SAFE_HEADERS = re.compile(r"^[A-Za-z0-9-]+$")
 _DUAL_SYNC_TIMEOUT_SECONDS = 120
+# Cloudflare's 524 fires after ~100 s without an origin response; start
+# streaming the master with margin instead of waiting for the whole build.
+DUAL_STREAM_AFTER_SECONDS = 45.0
+_DUAL_HEARTBEAT = b"# EasyProxy DUAL sync in progress\n"
 
 
 def _dual_error_code(error: BaseException) -> str:
@@ -373,12 +377,14 @@ class HLSProxyDualMixin:
                 selected_proxy = None
             return {
                 "url": stream_url,
+                "orig_url": target_url,
                 "headers": _safe_headers(result.get("request_headers") or headers),
                 "extractor_name": base_name,
                 "warp_off": bool(result.get("bypass_warp", warp_off)),
                 "proxy_off": proxy_off,
                 "forced_proxy": selected_proxy or forced_proxy,
                 "manifest": result.get("captured_manifest") or "",
+                "subtitles": result.get("subtitles") or [],
             }
         except DualLinksError:
             raise
@@ -711,6 +717,30 @@ class HLSProxyDualMixin:
             "exact": True,
         }
 
+    async def refresh_dual_audio_source(
+        self,
+        orig_url: str,
+        headers: dict,
+        extractor_name: str,
+        routing=None,
+    ) -> dict:
+        """Re-extract an expiring DUAL audio source when upstream segments return 403/410."""
+        warp_off = bool(getattr(routing, "warp_off", False))
+        forced_proxy = getattr(routing, "forced_proxy", None) or None
+        async with self.borrow_extractor(
+            orig_url,
+            headers,
+            host=extractor_name or None,
+            bypass_warp=warp_off,
+        ) as extractor:
+            return await extractor.extract(
+                orig_url,
+                force_refresh=True,
+                request_headers=headers,
+                bypass_warp=warp_off,
+                proxy=forced_proxy,
+            )
+
     async def _prepare_dual_audio(
         self,
         request,
@@ -746,6 +776,7 @@ class HLSProxyDualMixin:
                 "proxy_off": bool(source.get("proxy_off")),
                 "proxy_url": source.get("forced_proxy") or "",
                 "extractor_name": source.get("extractor_name") or "",
+                "origUrl": source.get("orig_url") or "",
             },
         )
         # cleanup_idle evicts tracks after TRACK_IDLE_SECONDS without segment
@@ -809,6 +840,74 @@ class HLSProxyDualMixin:
             return None
         return {**entry, "source": "audio", "sid": sid}
 
+    @staticmethod
+    def _external_subtitle_entries(video: dict, known: list[dict], limit: int = 80) -> list[dict]:
+        """Collect the video source's separate (non-HLS) subtitle files."""
+        known_urls = {str(item.get("url") or "") for item in known}
+        known_languages = {
+            str(item.get("language") or "").strip().lower() for item in known
+            if str(item.get("language") or "").strip()
+        }
+        entries: list[dict] = []
+        for item in video.get("subtitles") or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url or url in known_urls or not valid_public_url(url):
+                continue
+            language = str(item.get("language") or "").strip()
+            if language.lower() in known_languages:
+                continue
+            entries.append({
+                "url": url,
+                "language": language,
+                "name": item.get("display") or item.get("name") or item.get("label") or language,
+                "default": False,
+                "autoselect": True,
+                "forced": False,
+                "external": True,
+            })
+            if len(entries) >= limit:
+                break
+        return entries
+
+    async def _register_external_subtitle(
+        self,
+        request,
+        source: dict,
+        entry: dict,
+        token: str,
+    ) -> dict | None:
+        """Register one video-source SRT file, served on the video timeline."""
+        label = entry.get("name") or entry.get("language") or "subtitle"
+        try:
+            prepared = await self._dual_json(
+                request,
+                "POST",
+                "/dual/asub-ext",
+                {
+                    "token": token,
+                    "url": entry["url"],
+                    "language": entry.get("language") or "",
+                    "name": entry.get("name") or "",
+                    "headers": source.get("headers") or {},
+                    "warp_off": bool(source.get("warp_off")),
+                    "proxy_off": bool(source.get("proxy_off")),
+                    "proxy_url": source.get("forced_proxy") or "",
+                    "extractor_name": source.get("extractor_name") or "",
+                },
+            )
+        except (DualLinksError, dual_service.DualServiceError, asyncio.TimeoutError) as exc:
+            logger.warning("[DUAL] video subtitle '%s' skipped: %s", label, exc)
+            return None
+        except Exception as exc:
+            logger.warning("[DUAL] video subtitle '%s' failed: %r", label, exc)
+            return None
+        sid = str(prepared.get("sid") or "")
+        if not sid:
+            return None
+        return {**entry, "source": "video", "sid": sid}
+
     async def _dual_json(self, request, method: str, path: str, body: dict | None = None) -> dict:
         if method != "POST":
             raise DualLinksError(500, "unsupported internal DUAL method")
@@ -819,6 +918,8 @@ class HLSProxyDualMixin:
                 return await dual_service.prepare_audio_data(body or {}, request)
             if path == "/dual/asub":
                 return await dual_service.prepare_subtitle_data(body or {}, request)
+            if path == "/dual/asub-ext":
+                return await dual_service.prepare_external_subtitle_data(body or {}, request)
             if path == "/sync":
                 return await dual_service.sync_audio_data(body or {}, request)
             raise DualLinksError(500, f"unsupported internal DUAL path: {path}")
@@ -908,19 +1009,24 @@ class HLSProxyDualMixin:
             f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="dual-audio",LANGUAGE="{language}",NAME="{name}",DEFAULT=YES,AUTOSELECT=YES,URI="{audio_url}"',
         ]
         groups: list[str] = []
-        for group_id, source in (("dual-subs-video", "video"), ("dual-subs-audio", "audio")):
+        group_id = "dual-subs"
+        default_used = False
+        for source in ("video", "audio"):
             items = [
                 item for item in (result.get("subtitles") or [])
                 if item.get("source") == source and item.get("url")
             ]
             if not items:
                 continue
-            groups.append(group_id)
+            if not groups:
+                groups.append(group_id)
             for item in items:
                 subtitle_name = str(item.get("name") or item.get("language") or group_id).replace('"', "'")
                 subtitle_language = str(item.get("language") or "").replace('"', "'")
                 uri = str(item["url"]).replace('"', "%22")
-                default = "YES" if item.get("default") else "NO"
+                use_default = bool(item.get("default")) and not default_used
+                default_used = default_used or use_default
+                default = "YES" if use_default else "NO"
                 autoselect = "YES" if item.get("autoselect", True) else "NO"
                 forced = ",FORCED=YES" if item.get("forced") else ""
                 lines.append(
@@ -974,6 +1080,16 @@ class HLSProxyDualMixin:
         audio_spec = body.get("audio") or body.get("audio_url")
         requested_resolution = int(body.get("resolution") or 2160)
         required_video_resolution = 2160 if requested_resolution >= 2160 else 0
+        timing_started = time.monotonic()
+        timing_last = [timing_started]
+
+        def mark(label: str) -> None:
+            now = time.monotonic()
+            logger.info(
+                "[DUAL] timing %s +%.2fs total=%.2fs",
+                label, now - timing_last[0], now - timing_started,
+            )
+            timing_last[0] = now
         # These two sources are independent. Resolve both concurrently so a
         # slow extractor/proxy on one side does not delay starting the other,
         # and cancel the sibling immediately if either side fails.
@@ -987,6 +1103,7 @@ class HLSProxyDualMixin:
             video_coro,
             self._resolve_dual_spec_coalesced(audio_spec),
         )
+        mark("resolve_sources")
         playback_key = request.query.get("stream_key") or f"dual-{secrets.token_hex(6)}"
         video["stream_key"] = f"{playback_key}-video"
         audio["stream_key"] = f"{playback_key}-audio"
@@ -997,6 +1114,7 @@ class HLSProxyDualMixin:
             self._manifest(video),
             self._manifest(audio),
         )
+        mark("manifests")
         video_url, resolution, auto_reference, muxed_reference = self._pick_video(
             video_text, video_base, requested_resolution
         )
@@ -1011,11 +1129,15 @@ class HLSProxyDualMixin:
             requested_audio_lang,
             bypass_audio_language,
         )
+        mark("pick_streams")
         # Video-source subtitles stay on the original video timeline, so the
         # plain proxy is enough. Audio-source subtitles follow the shifted
         # audio and are registered below.
         video_subtitle_entries = _subtitle_entries(video_text, video_base)
         video_subtitle_urls = {entry["url"] for entry in video_subtitle_entries}
+        video_external_entries = self._external_subtitle_entries(
+            video, video_subtitle_entries
+        )
         audio_subtitle_entries = [
             entry for entry in _subtitle_entries(audio_text, audio_base)
             if entry["url"] not in video_subtitle_urls
@@ -1024,6 +1146,7 @@ class HLSProxyDualMixin:
         audio_media["url"] = selected_audio_url
         audio_media["manifest"] = ""
         audio_playlist, audio_playlist_base = await self._manifest(audio_media)
+        mark("audio_playlist")
 
         media_key = str(body.get("media_key") or body.get("mediaKey") or "").strip()
         if not media_key:
@@ -1055,6 +1178,7 @@ class HLSProxyDualMixin:
         # the expensive sync. SyncEngine receives the checked flag so misses
         # are not queried a second time later in the same request.
         cache_lookup = await dual_service.offsets.lookup(cache_payload)
+        mark("offset_lookup")
         cached_sync = self._cached_sync_result(
             cache_lookup,
             cache_key,
@@ -1068,6 +1192,7 @@ class HLSProxyDualMixin:
         token = str(session_result.get("token") or "")
         if not token:
             raise DualLinksError(502, "DUAL service did not return a session token")
+        mark("session")
 
         video_routing = {
             "warp_off": bool(video.get("warp_off")),
@@ -1116,6 +1241,12 @@ class HLSProxyDualMixin:
                 self._register_dual_subtitle(request, audio, entry, token)
             )
             for entry in audio_subtitle_entries
+        ]
+        subtitle_tasks += [
+            asyncio.create_task(
+                self._register_external_subtitle(request, video, entry, token)
+            )
+            for entry in video_external_entries
         ]
 
         audio_hid = ""
@@ -1193,6 +1324,7 @@ class HLSProxyDualMixin:
                 prepared_task.cancel()
                 await asyncio.gather(prepared_task, return_exceptions=True)
                 raise
+            mark("bridge_sync")
             prepared = await prepared_task
             audio_hid = str(prepared.get("hid") or "")
             if not audio_hid:
@@ -1200,13 +1332,16 @@ class HLSProxyDualMixin:
             # A bridge sync can outlive the session idle timeout, so rebuild the
             # audio URL on the token that is valid for this request.
             prepared["url"] = dual_service._audio_url(request, audio_hid, token)
+            mark("audio_prepared")
             if synced is None or str(synced.get("status") or "") != "ok":
                 synced = await self._dual_sync_json(request, sync_body(prepared))
             status = str(synced.get("status") or "")
             if status != "ok":
                 detail = synced.get("message") or synced.get("detail") or "DUAL sync failed"
                 raise DualLinksError(409, str(detail))
+            mark("sync")
             prepared_subtitles = await asyncio.gather(*subtitle_tasks)
+            mark("subtitles")
         except BaseException:
             for t in subtitle_tasks:
                 t.cancel()
@@ -1225,13 +1360,12 @@ class HLSProxyDualMixin:
         for prepared_subtitle in prepared_subtitles:
             if not prepared_subtitle:
                 continue
-            subtitle_items.append({
-                **prepared_subtitle,
-                "url": self._audio_url_with_sync(
-                    dual_service._subtitle_url(request, prepared_subtitle["sid"], token),
-                    synced,
-                ),
-            })
+            url = dual_service._subtitle_url(
+                request, prepared_subtitle["sid"], token
+            )
+            if prepared_subtitle["source"] == "audio":
+                url = self._audio_url_with_sync(url, synced)
+            subtitle_items.append({**prepared_subtitle, "url": url})
         result = {
             "status": status,
             "audio_lang": audio_lang,
@@ -1279,6 +1413,10 @@ class HLSProxyDualMixin:
                 raise DualLinksError(502, str(exc)) from exc
         result["video_url"] = self._dual_video_proxy_url(request, video_url, video, track_id)
         result["m3u8"] = self._dual_master(result)
+        mark("master")
+        logger.info(
+            "[DUAL] timing total %.2fs", time.monotonic() - timing_started
+        )
         return result
 
     async def handle_dual_sync_links(self, request):
@@ -1306,6 +1444,59 @@ class HLSProxyDualMixin:
                 status=502,
             )
 
+    async def _stream_dual_master(self, request, task: asyncio.Task):
+        """Send a chunked HLS master now and finish it when the build ends.
+
+        A cold DUAL build can exceed Cloudflare's ~100 s origin timeout; the
+        heartbeats are valid HLS comment lines that keep the edge reading.
+        """
+        logger.warning(
+            "[DUAL] master build still running after %.1fs; streaming early to keep the edge alive",
+            DUAL_STREAM_AFTER_SECONDS,
+        )
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+                "Content-Type": "application/vnd.apple.mpegurl",
+            },
+        )
+        try:
+            await response.prepare(request)
+            await response.write(b"#EXTM3U\n")
+            # A heartbeat right away keeps the edge happy while the build runs.
+            await response.write(_DUAL_HEARTBEAT)
+            while not task.done():
+                await asyncio.wait({task}, timeout=10.0)
+                if not task.done():
+                    await response.write(_DUAL_HEARTBEAT)
+            try:
+                result = task.result()
+            except Exception:  # noqa: BLE001 - headers are gone, report as HLS
+                logger.exception("[DUAL] master build failed after streaming started")
+                await response.write(b"#EXT-X-ENDLIST\n")
+            else:
+                lines = str((result or {}).get("m3u8") or "").splitlines()
+                if lines and lines[0].strip() == "#EXTM3U":
+                    # HLS allows exactly one #EXTM3U, already sent above.
+                    lines = lines[1:]
+                text = "\n".join(lines)
+                if request.get("sealed"):
+                    # Streamed bodies skip the sealing middleware: seal child URLs here.
+                    from services.sealed_urls import seal_urls_in_text
+                    text = seal_urls_in_text(text)
+                if text:
+                    await response.write((text + "\n").encode("utf-8"))
+            await response.write_eof()
+            return response
+        except (ConnectionResetError, asyncio.CancelledError):
+            task.cancel()
+            raise
+        finally:
+            if not task.done():
+                task.cancel()
+
     async def handle_dual_server_m3u8(self, request):
         """Build a combined HLS master from a Base64 JSON descriptor."""
         if not check_password(request):
@@ -1325,7 +1516,11 @@ class HLSProxyDualMixin:
             ).strip().lower()
             if bypass_query in {"1", "true", "yes", "on"}:
                 body["bypass_audio_language"] = True
-            result = await self._build_dual_result(request, body)
+            task = asyncio.create_task(self._build_dual_result(request, body))
+            done, _ = await asyncio.wait({task}, timeout=DUAL_STREAM_AFTER_SECONDS)
+            if not done:
+                return await self._stream_dual_master(request, task)
+            result = task.result()
             return web.Response(
                 text=result["m3u8"],
                 content_type="application/vnd.apple.mpegurl",

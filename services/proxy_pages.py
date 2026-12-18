@@ -9,6 +9,7 @@ import threading
 import services.proxy_shared as _shared
 from services import wg_tunnels
 from services import tor_proxy
+from services import ram
 from services.updater import check_update_info, apply_self_update, can_self_update, is_newer_version
 from services.proxy_shared import (
     logger, web, APP_VERSION, admin_guard, api_guard,
@@ -152,6 +153,8 @@ class HLSProxyPagesMixin:
 
     async def handle_root(self, request):
         """Serve la pagina principale index.html."""
+        if config_store.home_page_disabled():
+            return web.Response(status=404, text="404: Not Found", headers={"Cache-Control": "no-store"})
         try:
             # Refresh version on each page load
             await self._refresh_latest_version()
@@ -642,10 +645,13 @@ class HLSProxyPagesMixin:
             return web.json_response({"error": "Invalid password"}, status=401)
 
         resp = web.json_response({"ok": True, "scope": scope})
-        if scope == "admin":
-            resp.set_cookie("admin_token", admin_pw.decode(), httponly=True, samesite="lax", max_age=86400 * 30, path="/")
-        elif scope == "api":
-            resp.set_cookie("admin_token", api_pw.decode(), httponly=True, samesite="lax", max_age=86400 * 30, path="/")
+        if scope in ("admin", "api"):
+            # Signed session instead of the password itself, so a stolen cookie never reveals it.
+            from services.secure_state import seal_state
+            token = seal_state({"scope": scope}, "admin-cookie", 86400 * 30)
+            # `secure` only over https: self-hosted installs open the admin at http://localhost.
+            https = request.secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            resp.set_cookie("admin_token", token, httponly=True, secure=https, samesite="lax", max_age=86400 * 30, path="/")
         return resp
 
     async def handle_admin_logout(self, request):
@@ -656,14 +662,20 @@ class HLSProxyPagesMixin:
     @admin_guard
     async def handle_admin_api_get(self, request):
         config = config_store.get_all()
+        config["cloudflared_token_configured"] = bool(config.pop("cloudflared_token", ""))
         config["api_password_configured"] = bool(API_PASSWORD)
         config["admin_password_configured"] = bool(ADMIN_PASSWORD)
+        raw_home_env = os.environ.get("DISABLE_HOME_PAGE")
+        config["disable_home_page_env"] = bool(raw_home_env is not None and raw_home_env.strip())
+        config["disable_home_page_effective"] = config_store.home_page_disabled()
         config["app_version"] = APP_VERSION
         config["warp_status"] = await self.get_warp_status()
         config["warp_ip"] = getattr(self, '_warp_ip', '')
         config["available_extractors"] = self._get_available_extractors()
         config["system_stats"] = get_system_stats()
         config["active_streams"] = _shared.get_active_streams()
+        from services.proxy_extractor import extractor_activity
+        config["extractor_activity"] = extractor_activity()
         return web.json_response(config)
 
     def _get_available_extractors(self):
@@ -690,6 +702,7 @@ class HLSProxyPagesMixin:
             "global_proxies", "transport_routes", "extractor_proxies",
             "warp_off_extractors", "proxy_off_extractors", "warp_exclude_domains_custom", "proxy_exclude_domains",
             "max_res_extractors", "max_res_mpd", "max_res_hls",
+            "disable_home_page",
             "dvr_enabled",
             "max_recording_duration", "recordings_retention_days",
             "proxy_test_timeout", "proxy_test_concurrency",
@@ -926,9 +939,10 @@ class HLSProxyPagesMixin:
     def _extractor_test_limits(cls, configured: dict) -> tuple[int, list[str]]:
         """Concurrency and skipped extractors for the bulk test (RAM aware)."""
         try:
-            import psutil
-            total_gb = psutil.virtual_memory().total / (1024 ** 3)
+            total_gb = ram.total_bytes() / (1024 ** 3)
         except Exception:
+            total_gb = 4.0
+        if not total_gb:
             total_gb = 4.0
         if total_gb < 2.0:
             skipped = sorted(name for name in configured if name in cls._BROWSER_TEST_EXTRACTORS)

@@ -16,11 +16,13 @@ import asyncio
 import atexit
 import base64
 import email.utils
+import glob
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -31,6 +33,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 import config_store
+from services import ram
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +44,13 @@ _DEFAULT_UA_VERSION = "124.0.0.0"
 _XVFB_LOCK = asyncio.Lock()
 _XVFB_PROCESS: subprocess.Popen | None = None
 _XVFB_DISPLAY: str | None = None
+_XVFB_OWNED = False
+# Xvfb holds ~75 MB forever; stop it after a solve-free idleness window.
+_XVFB_LAST_USE = 0.0
+_ACTIVE_SOLVES = 0
 # Chromium needs headroom: on a 1 GB box launching it can trigger the OOM killer.
-_MIN_AVAILABLE_MB = float(os.getenv("TURNSTILE_MIN_AVAILABLE_MB", "400"))
+# Reduced to 150 MB default to allow Raspberry Pi (2GB) solving without false skips.
+_MIN_AVAILABLE_MB = float(os.getenv("TURNSTILE_MIN_AVAILABLE_MB", "150"))
 
 
 def _build_user_agent(chrome_path: str) -> str:
@@ -164,8 +172,13 @@ def _is_player_target(info: dict, host: str) -> bool:
     """
     if not host or info.get("type") != "iframe":
         return False
-    target_host = _host_of(info.get("url") or "")
-    return bool(target_host) and target_host == host
+    target_url = info.get("url") or info.get("title") or ""
+    target_host = _host_of(target_url)
+    if target_host and (target_host == host or target_host.endswith("." + host)):
+        return True
+    if host and host in target_url:
+        return True
+    return False
 
 
 def find_chrome() -> str | None:
@@ -245,21 +258,104 @@ def find_chrome() -> str | None:
     return None
 
 
-def _profile_dir() -> str:
-    """Persistent Chromium profile: cookies/clearance survive across solves."""
-    override = os.getenv("TURNSTILE_PROFILE_DIR", "").strip()
-    path = override or os.path.join(config_store.CONFIG_DIR, "turnstile-profile")
-    os.makedirs(path, exist_ok=True)
+def _clean_profile(path: str) -> None:
+    """Drop the lock/port files a dead Chromium leaves behind."""
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
         try:
             os.unlink(os.path.join(path, name))
         except OSError:
             pass
+
+
+def _configure_profile_dns(profile: str, proxy: str | None) -> None:
+    """Keep direct browser DNS aligned with Cloudflare DNS (bypasses ISP NXDOMAIN)."""
+    local_state_path = os.path.join(profile, "Local State")
+    try:
+        with open(local_state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+
+    if not proxy:
+        state["dns_over_https"] = {
+            "mode": "secure",
+            "templates": "https://cloudflare-dns.com/dns-query{?dns}",
+        }
+    else:
+        # Never bypass a configured proxy's DNS.
+        state["dns_over_https"] = {"mode": "off"}
+
+    try:
+        with open(local_state_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+    except OSError:
+        pass
+
+
+def _kill_profile_chrome(profile: str) -> None:
+    """Kill a leftover Chromium still holding ``profile`` (it blocks the new one)."""
+    if os.name != "nt":
+        try:
+            killed = subprocess.run(
+                ["pkill", "-f", f"user-data-dir={profile}"],
+                timeout=5,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+        except Exception as e:
+            logger.debug("Turnstile solver: pkill failed: %r", e)
+            return
+        if killed:
+            # Give it a moment to release the Singleton files.
+            time.sleep(0.5)
+        return
+    try:
+        import psutil
+    except Exception as e:
+        logger.debug("Turnstile solver: psutil unavailable: %r", e)
+        return
+    needle = f"user-data-dir={profile}".lower()
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        name = (proc.info.get("name") or "").lower()
+        if name not in ("chrome.exe", "msedge.exe"):
+            continue
+        if not any(needle in str(arg).lower() for arg in proc.info.get("cmdline") or []):
+            continue
+        try:
+            proc.kill()
+            logger.info("Turnstile solver: killed leftover %s (pid %s)", name, proc.pid)
+        except Exception as e:
+            logger.debug("Turnstile solver: kill %s failed: %r", name, e)
+
+
+def _profile_dir() -> str:
+    """Persistent Chromium profile: cookies/clearance survive across solves."""
+    override = os.getenv("TURNSTILE_PROFILE_DIR", "").strip()
+    path = override or os.path.join(config_store.CONFIG_DIR, "turnstile-profile")
+    os.makedirs(path, exist_ok=True)
+    _clean_profile(path)
     return path
 
 
+def _chrome_log_tail(path: str, lines: int = 10) -> str:
+    """Last lines of the Chrome stderr log, for DevToolsActivePort failures."""
+    try:
+        with open(path, "rb") as fh:
+            try:
+                fh.seek(-8192, os.SEEK_END)
+            except OSError:
+                fh.seek(0)
+            raw = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    tail = " | ".join(raw.splitlines()[-lines:]).strip()
+    return tail[-800:]
+
+
 def _stop_xvfb() -> None:
-    global _XVFB_PROCESS
+    global _XVFB_PROCESS, _XVFB_OWNED
     if _XVFB_PROCESS is not None and _XVFB_PROCESS.poll() is None:
         try:
             _XVFB_PROCESS.terminate()
@@ -270,11 +366,47 @@ def _stop_xvfb() -> None:
             except Exception:
                 pass
     _XVFB_PROCESS = None
+    _XVFB_OWNED = False
+
+
+def stop_xvfb_if_idle(idle_seconds: float = 300.0) -> bool:
+    """Stop the private Xvfb once no solve ran for `idle_seconds`."""
+    global _XVFB_LAST_USE
+    if _XVFB_PROCESS is None or _XVFB_PROCESS.poll() is not None:
+        return False
+    if _ACTIVE_SOLVES > 0:
+        return False
+    if time.monotonic() - _XVFB_LAST_USE < idle_seconds:
+        return False
+    _stop_xvfb()
+    _XVFB_LAST_USE = 0.0
+    logger.info("Turnstile solver: stopped idle Xvfb after %.0fs", idle_seconds)
+    return True
+
+
+def _display_alive(display: str) -> bool:
+    """True when the X socket of ``display`` accepts a connection.
+
+    A socket file outlives a crashed Xvfb: connecting is the only check that
+    tells a live server from a stale one.
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        return True
+    number = display.lstrip(":").split(".")[0]
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(0.5)
+    try:
+        sock.connect(f"/tmp/.X11-unix/X{number}")
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
 
 
 async def _ensure_display() -> str | None:
     """Display for headed Chromium: existing X11, or a private Xvfb."""
-    global _XVFB_PROCESS, _XVFB_DISPLAY
+    global _XVFB_PROCESS, _XVFB_DISPLAY, _XVFB_OWNED
     if os.name == "nt":
         return ""
     if sys.platform == "darwin":
@@ -284,27 +416,59 @@ async def _ensure_display() -> str | None:
         return existing
     async with _XVFB_LOCK:
         if _XVFB_DISPLAY:
-            return _XVFB_DISPLAY
+            if _XVFB_OWNED:
+                if _XVFB_PROCESS is not None and _XVFB_PROCESS.poll() is None:
+                    return _XVFB_DISPLAY
+                # Xvfb died: DISPLAY would point at a dead server and Chrome
+                # would exit before writing DevToolsActivePort.
+                logger.warning(
+                    "Turnstile solver: Xvfb on %s is gone, restarting", _XVFB_DISPLAY
+                )
+            elif _display_alive(_XVFB_DISPLAY):
+                return _XVFB_DISPLAY
+            else:
+                logger.warning(
+                    "Turnstile solver: X display %s disappeared, restarting",
+                    _XVFB_DISPLAY,
+                )
+            _XVFB_PROCESS = None
+            _XVFB_DISPLAY = None
+            _XVFB_OWNED = False
         xvfb = shutil.which("Xvfb")
         if not xvfb:
             return None
         for number in range(99, 105):
             display = f":{number}"
             if os.path.exists(f"/tmp/.X11-unix/X{number}"):
-                _XVFB_DISPLAY = display
-                return display
+                if _display_alive(display):
+                    _XVFB_DISPLAY = display
+                    _XVFB_OWNED = False
+                    return display
+                logger.debug(
+                    "Turnstile solver: stale X socket on %s, skipping", display
+                )
+                continue
             proc = subprocess.Popen(
                 [xvfb, display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            await asyncio.sleep(0.5)
-            if proc.poll() is None:
+            for _ in range(10):
+                await asyncio.sleep(0.25)
+                if proc.poll() is not None or _display_alive(display):
+                    break
+            if proc.poll() is None and _display_alive(display):
                 _XVFB_PROCESS = proc
                 _XVFB_DISPLAY = display
+                _XVFB_OWNED = True
+                _XVFB_LAST_USE = time.monotonic()
                 atexit.register(_stop_xvfb)
                 logger.info("Turnstile solver: started Xvfb on %s", display)
                 return display
+            try:
+                proc.kill()
+            except OSError:
+                pass
         return None
 
 
@@ -403,7 +567,7 @@ async def _solve(
     async with _SOLVE_LOCK:
         for attempt in (1, 2):
             solution = await _solve_once(
-                page_url, proxy, min(timeout, 30.0), mode, parent_url
+                page_url, proxy, min(timeout, 45.0), mode, parent_url
             )
             if solution:
                 return solution
@@ -429,8 +593,7 @@ async def launch_browser(
         return None
 
     try:
-        import psutil
-        available_mb = psutil.virtual_memory().available / (1024 ** 2)
+        available_mb = ram.available_bytes() / (1024 ** 2)
         if available_mb < _MIN_AVAILABLE_MB:
             logger.warning(
                 "%s: only %.0f MB RAM available (need %.0f MB), skipping browser solve",
@@ -459,7 +622,30 @@ async def launch_browser(
             env["DISPLAY"] = display
 
     profile = _profile_dir()
+    # A previous Chrome can stay alive and keep the profile locked, which makes
+    # the new one exit before writing DevToolsActivePort.
+    _kill_profile_chrome(profile)
+    _clean_profile(profile)
+    _configure_profile_dns(profile, proxy)
     ua = _build_user_agent(chrome)
+    use_mesa_llvmpipe = (
+        sys.platform.startswith("linux")
+        and (
+            "proot" in os.uname().release.lower()
+            or "android" in os.uname().release.lower()
+            or os.path.exists("/system/bin/app_process")
+        )
+        and bool(
+            glob.glob("/usr/lib/*/dri/swrast_dri.so")
+            or os.path.exists("/usr/lib/dri/swrast_dri.so")
+        )
+    )
+    if use_mesa_llvmpipe:
+        # SwiftShader Subzero JIT segfaults (exit 11) inside Android proot;
+        # Mesa llvmpipe via ANGLE GL + software compositing avoids it cleanly.
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        env["GALLIUM_DRIVER"] = "llvmpipe"
+
     cmd = [chrome]
     if headless:
         # Headless advertises HeadlessChrome: keep the client hint set coherent.
@@ -475,8 +661,6 @@ async def launch_browser(
         f"--user-data-dir={profile}",
         "--no-first-run",
         "--no-default-browser-check",
-        # WebGL must work: Cloudflare fingerprints its absence.
-        "--enable-unsafe-swiftshader",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
@@ -485,7 +669,19 @@ async def launch_browser(
         "--disable-blink-features=AutomationControlled",
         "--disable-extensions",
         "--disable-component-extensions-with-background-pages",
+        "--autoplay-policy=no-user-gesture-required",
     ])
+    if use_mesa_llvmpipe:
+        cmd.extend([
+            "--use-gl=angle",
+            "--use-angle=gl",
+            "--ignore-gpu-blocklist",
+            "--disable-gpu-compositing",
+            "--disable-accelerated-2d-canvas",
+        ])
+    else:
+        # WebGL must work: Cloudflare fingerprints its absence.
+        cmd.append("--enable-unsafe-swiftshader")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         cmd.append("--no-sandbox")
     if proxy:
@@ -494,17 +690,33 @@ async def launch_browser(
     cmd.append("about:blank")
     logger.debug("%s: launching (headless=%s): %s", label, headless, " ".join(cmd[:6]))
 
+    # Chrome's stderr explains an early exit (profile lock, dead DISPLAY).
+    log_path = os.path.join(config_store.CONFIG_DIR, "chrome-solver.log")
+    log = subprocess.DEVNULL
+    try:
+        os.makedirs(config_store.CONFIG_DIR, exist_ok=True)
+        log = open(log_path, "ab")
+    except OSError as e:
+        logger.debug("%s: cannot open %s: %r", label, log_path, e)
+
     proc = subprocess.Popen(
         cmd,
         env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=log,
+        stderr=log,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    if log is not subprocess.DEVNULL:
+        log.close()
     try:
         port = await _wait_devtools_port(profile)
         if not port:
-            logger.warning("%s: DevToolsActivePort not written", label)
+            tail = _chrome_log_tail(log_path)
+            logger.warning(
+                "%s: DevToolsActivePort not written%s",
+                label,
+                f" (chrome log: {tail})" if tail else "",
+            )
             raise RuntimeError("DevToolsActivePort not written")
 
         version = await asyncio.to_thread(_read_devtools_version, port)
@@ -529,30 +741,37 @@ async def _solve_once(
     mode: str = "stream",
     parent_url: str | None = None,
 ) -> dict | None:
-    launched = await launch_browser(proxy=proxy)
-    if not launched:
-        return None
-    proc, version, ua = launched
+    global _ACTIVE_SOLVES, _XVFB_LAST_USE
+    _ACTIVE_SOLVES += 1
+    _XVFB_LAST_USE = time.monotonic()
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.ws_connect(
-                version["webSocketDebuggerUrl"], max_msg_size=0
-            ) as ws:
-                return await _drive(ws, page_url, timeout, ua, mode, parent_url)
-    finally:
+        launched = await launch_browser(proxy=proxy)
+        if not launched:
+            return None
+        proc, version, ua = launched
         try:
-            proc.terminate()
-            proc.wait(timeout=10)
-        except Exception:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(
+                    version["webSocketDebuggerUrl"], max_msg_size=0
+                ) as ws:
+                    return await _drive(ws, page_url, timeout, ua, mode, parent_url)
+        finally:
             try:
-                proc.kill()
+                proc.terminate()
+                proc.wait(timeout=10)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    finally:
+        _ACTIVE_SOLVES = max(0, _ACTIVE_SOLVES - 1)
+        _XVFB_LAST_USE = time.monotonic()
 
 
 async def _wait_devtools_port(profile: str) -> int | None:
     port_file = os.path.join(profile, "DevToolsActivePort")
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if os.path.exists(port_file):
             try:
@@ -589,6 +808,42 @@ async def _response_json(cdp, request_id, session_id) -> dict | None:
     return None
 
 
+_INJECT_PRELOAD = (
+    "if (!/cloudflare/i.test(location.hostname)) {"
+    "try { Object.defineProperty(window, 'top', { get: () => ({}) }); } catch(e) {}"
+    "; try {"
+    "  const _OrigDate = window.Date;"
+    "  class _MockDate extends _OrigDate {"
+    "    constructor(...args) {"
+    "      if (args.length === 0 && new Error().stack && new Error().stack.indexOf('duration') !== -1) {"
+    "        super(1600000000000);"
+    "        return;"
+    "      }"
+    "      super(...args);"
+    "    }"
+    "  }"
+    "  _MockDate.prototype = _OrigDate.prototype;"
+    "  _MockDate.now = function() {"
+    "    if (new Error().stack && new Error().stack.indexOf('duration') !== -1) return 1600000000000;"
+    "    return _OrigDate.now();"
+    "  };"
+    "  window.Date = _MockDate;"
+    "} catch(e) {}"
+    "; setInterval(() => {"
+    "  try {"
+    "    const ts = document.querySelector('#ts'); if (ts) ts.style.pointerEvents = 'auto';"
+    "    const u = document.querySelector('#unmute'); if (u) u.click();"
+    "    const v = document.querySelector('video'); if (v && v.paused) v.play().catch(()=>{});"
+    "    if (window.jwplayer && typeof window.jwplayer === 'function') {"
+    "      const p = window.jwplayer('player');"
+    "      if (p && typeof p.play === 'function') p.play();"
+    "    }"
+    "  } catch(e) {}"
+    "}, 400);"
+    "}"
+)
+
+
 async def _drive(
     ws,
     page_url: str,
@@ -604,6 +859,7 @@ async def _drive(
     navigating straight to ``page_url`` makes the player bounce to xstream.to.
     """
     cdp = _CDP(ws)
+    setup_tasks: set[asyncio.Task] = set()
     try:
         target = await cdp.send("Target.createTarget", {"url": "about:blank"})
         attached = await cdp.send(
@@ -611,7 +867,18 @@ async def _drive(
             {"targetId": target["targetId"], "flatten": True},
         )
         sid = attached["sessionId"]
-        await cdp.send("Page.enable", {}, sid)
+        await cdp.send("Page.enable", {}, sid, timeout=40.0)
+        inject_preload = not (mode == "premium" and parent_url)
+        if inject_preload:
+            # Prevent "This player only works when embedded" and mock expired JWPlayer key dates
+            try:
+                await cdp.send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": _INJECT_PRELOAD},
+                    sid,
+                )
+            except Exception as e:
+                logger.debug("Turnstile solver: addScriptToEvaluateOnNewDocument failed: %r", e)
         # Same-origin players are not OOPIFs: their POST would surface here.
         await cdp.send("Network.enable", {}, sid)
         try:
@@ -632,20 +899,66 @@ async def _drive(
         iframe_host = _host_of(page_url) if parent_url else ""
         child_sessions: dict[str, str] = {}
 
-        async def _enable_child(child_sid: str) -> None:
+        def _drop_session(dead_sid: str) -> None:
+            for tid, csid in list(child_sessions.items()):
+                if csid == dead_sid:
+                    child_sessions.pop(tid, None)
+
+        async def _enable_child(child_sid: str, info: dict | None = None) -> None:
             # Runtime.enable is a known CDP detection vector; evaluate works
-            # without it.
-            for domain in ("Network.enable", "Page.enable", "Log.enable"):
+            # without it. Abort fast on detached sessions so dying ad iframes
+            # cannot stall the event loop.
+            target_url = (info or {}).get("url") or ""
+            is_player = bool(info and _is_player_target(info, iframe_host))
+            domains = ("Network.enable", "Page.enable", "Log.enable") if is_player else ("Network.enable", "Page.enable")
+            for domain in domains:
                 try:
-                    await cdp.send(domain, {}, child_sid)
+                    await cdp.send(domain, {}, child_sid, timeout=5.0)
                 except Exception as e:
                     logger.debug("Turnstile solver: %s failed: %r", domain, e)
+                    if _is_stale_session(e):
+                        _drop_session(child_sid)
+                        return
             try:
                 await cdp.send(
-                    "Emulation.setFocusEmulationEnabled", {"enabled": True}, child_sid
+                    "Target.setAutoAttach",
+                    {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
+                    child_sid,
+                    timeout=5.0,
                 )
             except Exception as e:
-                logger.debug("Turnstile solver: focus emulation failed: %r", e)
+                if _is_stale_session(e):
+                    _drop_session(child_sid)
+                    return
+            if inject_preload and "cloudflare" not in target_url:
+                try:
+                    await cdp.send(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        {"source": _INJECT_PRELOAD},
+                        child_sid,
+                        timeout=5.0,
+                    )
+                except Exception as e:
+                    if _is_stale_session(e):
+                        _drop_session(child_sid)
+                        return
+            if is_player:
+                try:
+                    await cdp.send(
+                        "Emulation.setFocusEmulationEnabled",
+                        {"enabled": True},
+                        child_sid,
+                        timeout=5.0,
+                    )
+                except Exception as e:
+                    logger.debug("Turnstile solver: focus emulation failed: %r", e)
+
+        def _spawn_enable_child(child_sid: str, info: dict | None = None) -> None:
+            task = asyncio.create_task(_enable_child(child_sid, info))
+            setup_tasks.add(task)
+            task.add_done_callback(
+                lambda t: (setup_tasks.discard(t), t.exception() if not t.cancelled() else None)
+            )
 
         if parent_url:
             # The OOPIF is reported before it navigates: discovery lets us
@@ -657,8 +970,8 @@ async def _drive(
         await cdp.send("Page.navigate", {"url": parent_url or page_url}, sid)
 
         deadline = time.monotonic() + timeout
-        # No player iframe in the parent page (~10s): play it as a top document.
-        direct_nav_at = time.monotonic() + 10
+        # No player iframe in the parent page (~25s): play it as a top document.
+        direct_nav_at = time.monotonic() + 25
         direct_nav_done = False
         player_seen = False
         iframe_sid = None
@@ -685,49 +998,62 @@ async def _drive(
                     url = params.get("request", {}).get("url", "")
                     if "challeng" in url or "turnstile" in url:
                         challenge_urls[params.get("requestId")] = url
-                elif method in ("Target.attachedToTarget", "Target.targetCreated"):
+                    if iframe_host and (iframe_host in url or "daddy.php" in url):
+                        if esid and esid != sid:
+                            iframe_sid = esid
+                        player_seen = True
+                elif method == "Target.attachedToTarget":
                     info = params.get("targetInfo", {})
                     tid = info.get("targetId") or ""
                     new_sid = params.get("sessionId")
-                    if info.get("type") not in ("iframe", "page"):
+                    if not new_sid or new_sid == sid or info.get("type") not in ("iframe", "page"):
                         continue
-                    if method == "Target.targetCreated":
-                        if not tid or tid in child_sessions:
-                            continue
-                        if not _is_player_target(info, iframe_host):
-                            continue
+                    if tid:
+                        child_sessions[tid] = new_sid
+                    # The POST/JSON the gate releases arrives on this session.
+                    if _is_player_target(info, iframe_host):
+                        await _enable_child(new_sid, info)
+                        iframe_sid = new_sid
+                        player_seen = True
+                    else:
+                        _spawn_enable_child(new_sid, info)
+                elif method == "Target.detachedFromTarget":
+                    dead_sid = params.get("sessionId")
+                    dead_tid = params.get("targetId")
+                    if dead_tid:
+                        child_sessions.pop(dead_tid, None)
+                    if dead_sid:
+                        _drop_session(dead_sid)
+                        if dead_sid == iframe_sid:
+                            iframe_sid = None
+                elif method == "Target.targetInfoChanged":
+                    info = params.get("targetInfo", {})
+                    tid = info.get("targetId") or ""
+                    if tid and tid not in child_sessions and _is_player_target(info, iframe_host):
                         try:
                             attached_child = await cdp.send(
                                 "Target.attachToTarget",
                                 {"targetId": tid, "flatten": True},
                             )
+                            new_sid = attached_child.get("sessionId")
+                            if new_sid:
+                                child_sessions[tid] = new_sid
+                                await _enable_child(new_sid, info)
+                                iframe_sid = new_sid
+                                player_seen = True
+                                logger.info(
+                                    "Turnstile solver: attached to player iframe on targetInfoChanged (%s)",
+                                    info.get("url"),
+                                )
                         except Exception as e:
                             logger.debug(
-                                "Turnstile solver: player target attach failed: %r", e
+                                "Turnstile solver: player target attach on targetInfoChanged failed: %r", e
                             )
-                            continue
-                        new_sid = attached_child.get("sessionId")
-                    if not new_sid:
-                        continue
-                    if tid:
-                        child_sessions[tid] = new_sid
-                    # The POST/JSON the gate releases arrives on this session.
-                    await _enable_child(new_sid)
-                    if info.get("type") == "iframe" and (
-                        not parent_url
-                        or iframe_sid is None
-                        or _is_player_target(info, iframe_host)
-                    ):
-                        iframe_sid = new_sid
-                    if _is_player_target(info, iframe_host):
-                        player_seen = True
-                elif method == "Target.targetInfoChanged":
-                    # The OOPIF often attaches before its URL is known.
-                    info = params.get("targetInfo", {})
-                    new_sid = child_sessions.get(info.get("targetId") or "")
-                    if new_sid and _is_player_target(info, iframe_host):
-                        iframe_sid = new_sid
-                        player_seen = True
+                    else:
+                        new_sid = child_sessions.get(tid)
+                        if new_sid and _is_player_target(info, iframe_host):
+                            iframe_sid = new_sid
+                            player_seen = True
                 elif method == "Network.responseReceived":
                     url = params.get("response", {}).get("url", "")
                     if esid == sid and server_date is None:
@@ -800,7 +1126,7 @@ async def _drive(
                         entry.get("text"),
                     )
 
-            if parent_url and not direct_nav_done and not player_seen:
+            if parent_url and not direct_nav_done and not player_seen and not child_sessions and "dembed.st" not in page_url:
                 if time.monotonic() >= direct_nav_at:
                     direct_nav_done = True
                     logger.info(
@@ -823,10 +1149,12 @@ async def _drive(
                             "Runtime.evaluate",
                             {"expression": "navigator.userAgent", "returnByValue": True},
                             iframe_sid,
+                            timeout=5.0,
                         )
                         actual_ua = (res_ua.get("result", {}) or {}).get("value") or None
                     except Exception as e:
                         if _is_stale_session(e):
+                            _drop_session(iframe_sid)
                             iframe_sid = None
                         logger.debug("Turnstile solver: UA probe failed: %r", e)
                 # Non-gated variant: the config already carries the signed URL.
@@ -838,10 +1166,12 @@ async def _drive(
                             "Runtime.evaluate",
                             {"expression": _READ_ECONFIG, "returnByValue": True},
                             iframe_sid,
+                            timeout=5.0,
                         )
                         encoded = plain.get("result", {}).get("value")
                     except Exception as e:
                         if _is_stale_session(e):
+                            _drop_session(iframe_sid)
                             iframe_sid = None
                         logger.debug("Turnstile solver: _econfig read failed: %r", e)
                         encoded = None
@@ -868,40 +1198,46 @@ async def _drive(
                             "_solver_user_agent": actual_ua or ua,
                         }
                         return solution
-                if iframe_sid and clicks < 4:
-                    try:
-                        probe = await cdp.send(
-                            "Runtime.evaluate",
-                            {"expression": _FIND_WIDGET, "returnByValue": True},
-                            iframe_sid,
-                        )
-                        raw = probe.get("result", {}).get("value")
-                    except Exception as e:
-                        if _is_stale_session(e):
-                            iframe_sid = None
-                        logger.debug("Turnstile solver: widget probe failed: %r", e)
-                        raw = None
-                    if raw:
-                        pos = json.loads(raw)
-                        clicks += 1
-                        for kind in ("mousePressed", "mouseReleased"):
-                            try:
-                                await cdp.send(
-                                    "Input.dispatchMouseEvent",
-                                    {
-                                        "type": kind,
-                                        "x": pos["x"],
-                                        "y": pos["y"],
-                                        "button": "left",
-                                        "clickCount": 1,
-                                    },
-                                    iframe_sid,
-                                )
-                            except Exception as e:
-                                logger.debug("Turnstile solver: click failed: %r", e)
-                        logger.info(
-                            "Turnstile solver: clicked widget (%d/4)", clicks
-                        )
+                if clicks < 4:
+                    probe_sids = [iframe_sid] + [s for s in child_sessions.values() if s != iframe_sid]
+                    for psid in [s for s in probe_sids if s]:
+                        try:
+                            probe = await cdp.send(
+                                "Runtime.evaluate",
+                                {"expression": _FIND_WIDGET, "returnByValue": True},
+                                psid,
+                                timeout=5.0,
+                            )
+                            raw = probe.get("result", {}).get("value")
+                        except Exception as e:
+                            if _is_stale_session(e):
+                                _drop_session(psid)
+                                if psid == iframe_sid:
+                                    iframe_sid = None
+                            logger.debug("Turnstile solver: widget probe failed: %r", e)
+                            raw = None
+                        if raw:
+                            pos = json.loads(raw)
+                            clicks += 1
+                            for kind in ("mousePressed", "mouseReleased"):
+                                try:
+                                    await cdp.send(
+                                        "Input.dispatchMouseEvent",
+                                        {
+                                            "type": kind,
+                                            "x": pos["x"],
+                                            "y": pos["y"],
+                                            "button": "left",
+                                            "clickCount": 1,
+                                        },
+                                        psid,
+                                    )
+                                except Exception as e:
+                                    logger.debug("Turnstile solver: click failed: %r", e)
+                            logger.info(
+                                "Turnstile solver: clicked widget (%d/4)", clicks
+                            )
+                            break
 
             if mode == "stream" and time.monotonic() >= next_fallback:
                 next_fallback = time.monotonic() + 2
@@ -915,10 +1251,13 @@ async def _drive(
                             "Runtime.evaluate",
                             {"expression": _READ_STREAM_URL, "returnByValue": True},
                             probe_sid,
+                            timeout=5.0,
                         )
                     except Exception as e:
-                        if _is_stale_session(e) and probe_sid == iframe_sid:
-                            iframe_sid = None
+                        if _is_stale_session(e):
+                            _drop_session(probe_sid)
+                            if probe_sid == iframe_sid:
+                                iframe_sid = None
                         logger.debug(
                             "Turnstile solver: stream URL probe failed: %r", e
                         )
@@ -987,4 +1326,6 @@ async def _drive(
         )
         return None
     finally:
+        for task in list(setup_tasks):
+            task.cancel()
         await cdp.close()

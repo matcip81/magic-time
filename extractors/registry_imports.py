@@ -45,6 +45,7 @@ _MODULES = (
     ("extractors.vidsonic", ("VidSonicExtractor",)),
     ("extractors.vidlink", ("VidLinkExtractor",)),
     ("extractors.vidfast", ("VidFastExtractor",)),
+    ("extractors.movy", ("MovyExtractor",)),
     ("extractors.mediaset", ("MediasetExtractor", "WittyTVExtractor")),
     ("extractors.raiplay", ("RaiPlayExtractor",)),
     (
@@ -63,6 +64,8 @@ _MODULES = (
     ("extractors.ppv", ("PPVExtractor",)),
     ("extractors.ntv", ("NTVExtractor",)),
     ("extractors.streamcorner", ("StreamcornerExtractor",)),
+    ("extractors.abyss", ("AbyssExtractor",)),
+    ("extractors.partite", ("PartiteExtractor",)),
 )
 
 # Stand-ins used when extractors.ads is unavailable, so the ADS pattern users

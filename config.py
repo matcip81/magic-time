@@ -45,7 +45,7 @@ _SOCKET_CHECK_EXECUTOR = ThreadPoolExecutor(
 )
 
 
-APP_VERSION = "2.14.18"
+APP_VERSION = "2.15.13"
 
 
 def get_extractor_proxies(extractor_name: str) -> list:
@@ -687,12 +687,11 @@ def get_connector_for_proxy(proxy_url: str, **kwargs):
     # avoidable timeouts/buffering. The caller still controls pool limits and
     # idle cleanup.
     if is_warp:
-        # Keep the original hostname in the SOCKS request so TLS preserves
-        # SNI/certificate validation. wireproxy itself is IPv4-only, so its
-        # remote resolver selects the IPv4 path without replacing the host
-        # with a bare address before TLS.
+        # wireproxy's internal DNS stalls 7-60s under load; resolve IPv4 locally
+        # instead. aiohttp_socks still passes server_hostname for TLS SNI/certs.
         force_ipv4 = False
-        rdns = True
+        rdns = False
+        kwargs.setdefault("family", socket.AF_INET)
         kwargs.setdefault("keepalive_timeout", 15)
         kwargs.setdefault("force_close", False)
 
@@ -704,15 +703,39 @@ def get_connector_for_proxy(proxy_url: str, **kwargs):
     return connector_cls.from_url(connector_url, rdns=rdns, **kwargs)
 
 
-def get_curl_ipv4_options(proxy_url: str | None) -> dict:
-    """Return curl_cffi options for IPv4-only WARP upstream requests."""
-    if not proxy_url or not is_warp_proxy_url(proxy_url):
-        return {}
+_CURL_SUPPORTS_DNS_SERVERS: bool | None = None
+
+
+def _check_curl_dns_servers() -> bool:
+    global _CURL_SUPPORTS_DNS_SERVERS
+    if _CURL_SUPPORTS_DNS_SERVERS is None:
+        try:
+            from curl_cffi import Curl, CurlOpt
+            c = Curl()
+            try:
+                c.setopt(CurlOpt.DNS_SERVERS, "1.1.1.1")
+                _CURL_SUPPORTS_DNS_SERVERS = True
+            except Exception:
+                _CURL_SUPPORTS_DNS_SERVERS = False
+            finally:
+                c.close()
+        except Exception:
+            _CURL_SUPPORTS_DNS_SERVERS = False
+    return _CURL_SUPPORTS_DNS_SERVERS
+
+
+def get_curl_ipv4_options(proxy_url: str | None = None) -> dict:
+    """curl_cffi options: Cloudflare DNS unless disabled, IPv4-only to avoid IPv6 hangs."""
     try:
         from curl_cffi import CurlOpt
     except ImportError:
         return {}
-    return {"curl_options": {CurlOpt.IPRESOLVE: 1}}
+    options = {}
+    servers = get_dns_servers()
+    if servers and _check_curl_dns_servers():
+        options[CurlOpt.DNS_SERVERS] = ",".join(servers)
+    options[CurlOpt.IPRESOLVE] = 1
+    return {"curl_options": options} if options else {}
 
 
 class _IPv4ProxyConnector(ProxyConnector):
@@ -793,6 +816,26 @@ def is_managed_tunnel_proxy_url(proxy_url: str | None) -> bool:
         return False
 
 
+def get_curl_proxy_url(proxy_url: str | None) -> str | None:
+    """Proxy URL for curl_cffi: managed SOCKS tunnels resolve DNS remotely.
+
+    libcurl resolves hostnames locally for ``socks5://`` (container resolver).
+    WARP/Tor/WireGuard must resolve inside the tunnel, so upgrade the scheme.
+    """
+    if not proxy_url:
+        return None
+    value = str(proxy_url).strip()
+    if value.startswith("socks5://") and is_managed_tunnel_proxy_url(value):
+        value = "socks5h://" + value[len("socks5://") :]
+    return value
+
+
+def get_curl_proxy_map(proxy_url: str | None) -> dict[str, str] | None:
+    """curl_cffi ``proxies`` mapping for one route."""
+    value = get_curl_proxy_url(proxy_url)
+    return {"http": value, "https": value} if value else None
+
+
 def get_solver_proxy_url(proxy_url: str | None) -> str | None:
     """Return a browser-safe proxy while preserving the selected route."""
     if not proxy_url:
@@ -838,11 +881,25 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
 PORT = int(os.environ.get("PORT", 7860))
 
 
+def get_dns_servers() -> tuple[str, ...]:
+    """DNS resolvers for direct traffic: Cloudflare."""
+    return ("1.1.1.1", "1.0.0.1")
+
+
 def _password_matches(value, expected):
     """Confronto a tempo costante, tollerante a None."""
     return bool(expected) and hmac.compare_digest(
         str(value or "").encode(), str(expected).encode()
     )
+
+
+def _cookie_scope(request):
+    token = request.cookies.get("admin_token")
+    if not token:
+        return ""
+    from services.secure_state import open_state  # lazy: secure_state imports config
+    data = open_state(token, "admin-cookie")
+    return str(data.get("scope") or "") if isinstance(data, dict) else ""
 
 
 def check_password(request):
@@ -865,7 +922,7 @@ def check_password(request):
     if ADMIN_PASSWORD and _password_matches(token, ADMIN_PASSWORD):
         return True
 
-    return False
+    return _cookie_scope(request) in ("admin", "api")
 
 
 def check_admin_password(request):
@@ -883,7 +940,7 @@ def check_admin_password(request):
             request.headers.get("x-api-password"),
             request.cookies.get("admin_token"),
         )
-    )
+    ) or _cookie_scope(request) == "admin"
 
 
 def get_client_ip(request):
@@ -1090,6 +1147,8 @@ def get_system_stats():
             return "wgx"
         if "warp" in value:
             return "warp"
+        if "cloudflared" in value:
+            return "cloudflared"
         return "other"
 
     def _process_snapshot(process, role: str, memory_info) -> dict:

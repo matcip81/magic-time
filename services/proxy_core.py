@@ -20,6 +20,7 @@ import psutil
 import config_store
 import config as _config
 import services.wg_tunnels as wg_tunnels
+from services import ram
 from services.session_lifetime import retire_session
 from services.socks_bridge import close_socks_bridges
 
@@ -95,11 +96,76 @@ class SharedSessionWrapper:
         pass
 
 
+class _DrmGate:
+    """Admission control based on the RAM actually available right now."""
+
+    def __init__(self, margin: int):
+        self.margin = margin
+        self.used = 0
+        self._cond = asyncio.Condition()
+
+    def _limit(self) -> int:
+        available = ram.available_bytes()
+        if available:
+            return max(0, available - self.margin)
+        total = ram.total_bytes()
+        return max(64 * 1024 * 1024, int(total * 0.25)) if total else 64 * 1024 * 1024
+
+    async def acquire(self, weight: int) -> int:
+        async with self._cond:
+            while True:
+                limit = self._limit()
+                # A single decrypt must always be able to run, even if its
+                # estimate exceeds the current headroom.
+                if self.used == 0 or self.used + weight <= limit:
+                    self.used += weight
+                    return weight
+                await self._cond.wait()
+
+    async def release(self, weight: int) -> None:
+        async with self._cond:
+            self.used = max(0, self.used - weight)
+            self._cond.notify_all()
+
+
+class _DrmSlot:
+    def __init__(self, limiter, weight):
+        self.limiter = limiter
+        self.weight = weight
+        self.taken = 0
+
+    async def __aenter__(self):
+        self.taken = await self.limiter.acquire(self.weight)
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.limiter.release(self.taken)
+
+
 class HLSProxyCoreMixin:
 
     # Extractor polls for the same source+client reuse one playback namespace
     # for this long (matches the 60s per-stream session idle TTL).
     STREAM_KEY_REUSE_SECONDS = 60.0
+
+    # CENC segments are decrypted in parallel by DASH players; each decrypt can
+    # hold several full copies of the segment. Admission is weighted by the real
+    # segment size and limited by the RAM available right now, so nothing needs
+    # to be tuned per host and 4K chunks queue while 1080p ones still run.
+    @staticmethod
+    def _drm_margin_bytes() -> int:
+        """RAM kept free for everything else while decrypting."""
+        total = ram.total_bytes()
+        if not total:
+            return 128 * 1024 * 1024
+        return max(128 * 1024 * 1024, int(total * 0.25))
+
+    def _drm_slot(self, size_bytes: int = 0):
+        gate = getattr(self, "_drm_gate", None)
+        if gate is None:
+            gate = self._drm_gate = _DrmGate(self._drm_margin_bytes())
+        # The decrypter keeps ~6 full copies of the segment alive at once.
+        return _DrmSlot(gate, max(1, int(size_bytes) * 6))
 
     @staticmethod
     def _pow_search(hmac_hash: str, resource: str, number: str, ts: int, max_iter: int) -> int:
@@ -219,6 +285,11 @@ class HLSProxyCoreMixin:
                 # pages in its RSS. Recycle only after real WARP inactivity;
                 # health probes do not count as playback activity.
                 await self._recycle_idle_warp(time.monotonic())
+
+                # 6. Stop the private Xvfb (~75 MB) once no Turnstile solve ran
+                # for its idle window.
+                from services import turnstile_cdp
+                turnstile_cdp.stop_xvfb_if_idle()
 
             except Exception as e:
                 logger.error("Cleanup stale sessions error: %s", e)
@@ -463,6 +534,47 @@ class HLSProxyCoreMixin:
                 f"error={type(exc).__name__}{suffix}{down_log}"
             )
 
+    async def _probe_warp_external(self, timeout_sec: float = 10.0) -> tuple[bool, str]:
+        """Reach a non-Cloudflare host through WARP.
+
+        A degraded wireproxy keeps answering cdn-cgi/trace quickly while every
+        other new connection stalls ~12s in the handshake, so the trace probe
+        alone never triggers a reconnect.
+        """
+        url = "https://www.google.com/generate_204"
+        started = time.monotonic()
+
+        async def fetch():
+            connector = get_connector_for_proxy(
+                _shared.WARP_PROXY_URL, limit=0, health_check=True
+            )
+            async with ClientSession(
+                connector=connector, timeout=ClientTimeout(total=timeout_sec)
+            ) as session:
+                async with session.get(url) as resp:
+                    await resp.read()
+
+        task = asyncio.ensure_future(fetch())
+        # A stalled SOCKS handshake ignores both ClientTimeout and cancellation
+        # until python-socks' own 60s timeout: stop waiting, let it expire alone.
+        done, _ = await asyncio.wait({task}, timeout=timeout_sec)
+        if not done:
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            task.cancel()
+            return False, (
+                f"component=warp_tunnel external={url} error=TimeoutError "
+                f"after {timeout_sec:.0f}s"
+            )
+        try:
+            task.result()
+            # Any HTTP answer proves the tunnel carries external traffic.
+            return True, f"external=ok {time.monotonic() - started:.1f}s"
+        except Exception as exc:
+            return False, (
+                f"component=warp_tunnel external={url} error={type(exc).__name__} "
+                f"after {time.monotonic() - started:.1f}s"
+            )
+
     async def _warp_keepalive(self):
         """Probe WARP periodically and reconnect after consecutive failures."""
         consecutive_failures = 0
@@ -474,6 +586,8 @@ class HLSProxyCoreMixin:
                     continue
 
                 healthy, reason = await self._probe_warp(timeout_sec=12)
+                if healthy:
+                    healthy, reason = await self._probe_warp_external()
                 if healthy:
                     if consecutive_failures:
                         logger.warning(
@@ -490,6 +604,11 @@ class HLSProxyCoreMixin:
                     reason,
                 )
                 if consecutive_failures < 2:
+                    continue
+                # A slow-but-working tunnel must not be restarted every minute.
+                if "external=" in reason and time.time() - getattr(
+                    self, "_last_warp_reconnect_time", 0
+                ) < 180:
                     continue
 
                 result = await self.reconnect_warp()
@@ -620,19 +739,26 @@ class HLSProxyCoreMixin:
                 "/bin/sh",
                 WARP_CTL_SCRIPT,
                 action,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-            return await asyncio.wait_for(proc.wait(), timeout=20)
-        except asyncio.TimeoutError:
-            if proc and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
-            logger.warning("WARP control %s timed out", action)
-            return 124
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                logger.warning("WARP control %s timed out", action)
+                return 124
+            rc = proc.returncode
+            if rc != 0:
+                detail = (stderr or stdout or b"").decode("utf-8", "replace").strip()
+                logger.warning(
+                    "WARP control %s failed (rc=%s): %s",
+                    action,
+                    rc,
+                    detail[-500:] or "no output",
+                )
+            return rc
         except asyncio.CancelledError:
             if proc and proc.returncode is None:
                 try:
@@ -839,6 +965,37 @@ class HLSProxyCoreMixin:
         return None
 
     @staticmethod
+    def _ts_payload_offset(data: bytes | None, packets: int = 5) -> int | None:
+        """First offset whose 0x47 sync repeats for `packets` 188-byte packets."""
+        if not data or len(data) < 188 * packets:
+            return None
+        limit = len(data) - 188 * (packets - 1)
+        pos = data.find(b"\x47")
+        while pos != -1 and pos < limit:
+            if all(data[pos + 188 * k] == 0x47 for k in range(1, packets)):
+                return pos
+            pos = data.find(b"\x47", pos + 1)
+        return None
+
+    @classmethod
+    def _extract_ts_blocks(cls, data: bytes, start: int) -> bytes:
+        """Concatenate 188-byte packets, skipping provider block separators."""
+        out = bytearray()
+        pos = start
+        size = len(data)
+        while pos is not None and pos + 188 <= size:
+            while pos + 188 <= size and data[pos] == 0x47:
+                out += data[pos:pos + 188]
+                pos += 188
+            if pos + 188 > size:
+                break
+            nxt = cls._ts_payload_offset(data[pos:], packets=5)
+            if nxt is None:
+                break
+            pos += nxt
+        return bytes(out)
+
+    @staticmethod
     def _unwrap_image_ts_payload(content: bytes) -> bytes | None:
         """Recover raw MPEG-TS wrapped in an image container.
 
@@ -867,24 +1024,67 @@ class HLSProxyCoreMixin:
             try:
                 import io
                 from PIL import Image
-                raw = Image.open(io.BytesIO(content)).convert("RGB").tobytes()
+                img = Image.open(io.BytesIO(content))
+                raw = img.tobytes() if img.mode == "RGB" else img.convert("RGB").tobytes()
             except Exception:
                 raw = None
             if raw is not None:
-                if raw[:8] == b"TIKTIKPX":
-                    length = int.from_bytes(raw[8:12], "big")
-                    if 2 <= length <= len(raw) - 12:
-                        gz = raw[12:12 + length]
-                        if gz[:2] == b"\x1f\x8b":
+                # 1. Look for TIKTIKPX or TIKTIKTSGZ in decompressed image pixels
+                for magic in (b"TIKTIKPX", b"TIKTIKTSGZ"):
+                    m_idx = raw.find(magic)
+                    if m_idx != -1:
+                        pay = raw[m_idx + len(magic):]
+                        gz = None
+                        if len(pay) >= 6 and pay[4:6] == b"\x1f\x8b":
+                            length = int.from_bytes(pay[:4], "big")
+                            gz = pay[4:4 + length] if 2 <= length <= len(pay) - 4 else pay[4:]
+                        elif len(pay) >= 2 and pay[:2] == b"\x1f\x8b":
+                            gz = pay
+                        if gz:
                             try:
                                 ts = gzip.decompress(gz)
                             except Exception:
                                 ts = None
                             if ts is not None and len(ts) > 188 and ts[0] == 0x47 and ts[188] == 0x47:
                                 return ts
+
+                raw_idx = raw.find(b"TIKTIKRAW")
+                if raw_idx != -1:
+                    ts = raw[raw_idx + len(b"TIKTIKRAW"):]
+                    if len(ts) > 188 and ts[0] == 0x47 and ts[188] == 0x47:
+                        return bytes(ts)
+
+                offset = HLSProxyCoreMixin._ts_payload_offset(raw)
+                if offset is not None:
+                    ts = HLSProxyCoreMixin._extract_ts_blocks(raw, offset)
+                    if len(ts) > 188 * 4:
+                        logger.debug(
+                            "Unwrapped %d TS bytes from PNG pixels at offset %d (%d -> %d bytes)",
+                            len(ts), offset, len(content), len(ts),
+                        )
+                        return ts
             # PNG without a recognized payload: fall through to the raw
             # magic / generic sync scan below (mirrors the JS unwrapper,
             # which keeps searching TRAW/TSGZ/0x47 on the raw file bytes).
+
+        # Search TIKTIKPX or TIKTIKTSGZ directly on content bytes
+        for magic in (b"TIKTIKPX", b"TIKTIKTSGZ"):
+            m_idx = content.find(magic)
+            if m_idx != -1:
+                pay = content[m_idx + len(magic):]
+                gz = None
+                if len(pay) >= 6 and pay[4:6] == b"\x1f\x8b":
+                    length = int.from_bytes(pay[:4], "big")
+                    gz = pay[4:4 + length] if 2 <= length <= len(pay) - 4 else pay[4:]
+                elif len(pay) >= 2 and pay[:2] == b"\x1f\x8b":
+                    gz = pay
+                if gz:
+                    try:
+                        ts = gzip.decompress(gz)
+                    except Exception:
+                        ts = None
+                    if ts is not None and len(ts) > 188 and ts[0] == 0x47 and ts[188] == 0x47:
+                        return ts
 
         # Raw TS behind the "TIKTIKRAW" magic (JS: TRAW, first byte 0x47).
         # Require the +188 sync as well to avoid false positives.
@@ -904,17 +1104,12 @@ class HLSProxyCoreMixin:
             if ts is not None and len(ts) > 188 and ts[0] == 0x47 and ts[188] == 0x47:
                 return ts
 
-        # Generic fallback (JS: first 0x47 with another 0x47 at +188).
-        # Use find() iteration (C speed) and require a third sync at +376
-        # when available to avoid false positives inside PNG bytes.
-        pos = content.find(b"\x47")
-        end = len(content) - 188
-        while pos != -1 and pos <= end:
-            if content[pos + 188] == 0x47 and (
-                len(content) <= pos + 376 or content[pos + 376] == 0x47
-            ):
-                return bytes(content[pos:])
-            pos = content.find(b"\x47", pos + 1, end + 1)
+        # Generic fallback (JS: first 0x47 with more sync bytes at +188).
+        offset = HLSProxyCoreMixin._ts_payload_offset(content)
+        if offset is not None:
+            ts = HLSProxyCoreMixin._extract_ts_blocks(content, offset)
+            if len(ts) > 188 * 4:
+                return ts
         return None
 
     @staticmethod
@@ -950,8 +1145,10 @@ class HLSProxyCoreMixin:
                 )
                 return unwrapped
 
-        # Fast path: not a PNG at all -> nothing to do.
-        if not content.startswith(png_sig):
+        # Fast path: not a PNG/WebP wrapper -> nothing to do. WebP wrappers
+        # whose image payload does not decode (a fake RIFF/WEBP header glued
+        # in front of the TS) still need the sync-byte scan below.
+        if not is_image:
             return content
 
         # Generic path: scan for the first TS sync byte (0x47) that repeats at
@@ -1208,7 +1405,7 @@ class HLSProxyCoreMixin:
                         proxy,
                         limit=0,
                         limit_per_host=0,
-                        keepalive_timeout=15,
+                        keepalive_timeout=60,
                         enable_cleanup_closed=True,
                     )
                     timeout = ClientTimeout(
@@ -1220,6 +1417,7 @@ class HLSProxyCoreMixin:
                     stream_session = ClientSession(
                         timeout=timeout,
                         connector=connector,
+                        read_bufsize=1024 * 1024,
                     )
                     self._stream_proxy_sessions[stream_key] = stream_session
                 self._stream_proxy_session_atimes[stream_key] = time.time()
@@ -1282,7 +1480,7 @@ class HLSProxyCoreMixin:
                 connector_kwargs = {
                     "limit": 0,
                     "limit_per_host": 0,
-                    "keepalive_timeout": 15,
+                    "keepalive_timeout": 60,
                     "enable_cleanup_closed": True,
                     "use_dns_cache": True,
                 }
@@ -1297,6 +1495,7 @@ class HLSProxyCoreMixin:
                         sock_read=30,
                     ),
                     connector=connector,
+                    read_bufsize=1024 * 1024,
                 )
                 self._stream_proxy_sessions[stream_key] = stream_session
             self._stream_proxy_session_atimes[stream_key] = time.time()
@@ -1524,6 +1723,21 @@ class HLSProxyCoreMixin:
         )
         async with HLSProxyCoreMixin.hold_extractor(self, extractor):
             yield extractor
+
+    async def _close_extractor_now(self, extractor):
+        """Drop and close an extractor immediately (failed extraction)."""
+        if extractor is None:
+            return
+        for key, value in list(self.extractors.items()):
+            if value is extractor:
+                self.extractors.pop(key, None)
+                getattr(self, "_extractor_atimes", {}).pop(key, None)
+        close = getattr(extractor, "close", None)
+        if close:
+            try:
+                await close()
+            except Exception:
+                pass
 
     def _retire_extractors(self, extractors):
         """Detach extractor instances from the cache and drain their sessions:
